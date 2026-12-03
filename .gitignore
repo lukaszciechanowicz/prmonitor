@@ -1,0 +1,8 @@
+.build/
+dist/
+.DS_Store
+.swiftpm/
+*.xcodeproj/
+.env
+*.p12
+*.mobileprovision

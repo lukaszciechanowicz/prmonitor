@@ -1,0 +1,123 @@
+import Foundation
+
+public enum Signal: String, Codable, Sendable {
+    case idle, success, waiting, running, failure, unknown
+}
+
+public struct Check: Codable, Identifiable, Equatable, Sendable {
+    public var id: String
+    public var name: String
+    public var signal: Signal
+    public var detail: String
+    public var url: URL?
+    public init(id: String, name: String, signal: Signal, detail: String = "", url: URL? = nil) {
+        self.id = id; self.name = name; self.signal = signal; self.detail = detail; self.url = url
+    }
+}
+
+public struct PullRequest: Codable, Identifiable, Equatable, Sendable {
+    public var id: String { "\(repository)#\(number)" }
+    public var repository: String
+    public var number: Int
+    public var title: String
+    public var url: URL
+    public var headSHA: String
+    public var branch: String
+    public var state: String
+    public var reviewDecision: String
+    public var isDraft: Bool
+    public var checks: [Check]
+    public init(repository: String, number: Int, title: String, url: URL, headSHA: String, branch: String,
+                state: String = "OPEN", reviewDecision: String = "", isDraft: Bool = false, checks: [Check] = []) {
+        self.repository = repository; self.number = number; self.title = title; self.url = url
+        self.headSHA = headSHA; self.branch = branch; self.state = state; self.reviewDecision = reviewDecision
+        self.isDraft = isDraft; self.checks = checks
+    }
+    public var signal: Signal {
+        if checks.contains(where: { $0.signal == .failure }) { return .failure }
+        if checks.contains(where: { [.running, .waiting, .unknown].contains($0.signal) }) { return .waiting }
+        return reviewDecision == "APPROVED" && !isDraft ? .success : .waiting
+    }
+    public var reviewLabel: String {
+        if isDraft { return "Draft" }
+        switch reviewDecision {
+        case "APPROVED": return "Approved · awaiting merge"
+        case "CHANGES_REQUESTED": return "Changes requested"
+        default: return "Awaiting review"
+        }
+    }
+}
+
+public struct StackRun: Codable, Identifiable, Equatable, Sendable {
+    public var id: String { "\(stackID)/\(runID)" }
+    public var stackID: String
+    public var stackName: String
+    public var runID: String
+    public var state: String
+    public var signal: Signal
+    public var url: URL
+    public var pullRequestID: String?
+    public init(stackID: String, stackName: String, runID: String, state: String, signal: Signal,
+                url: URL, pullRequestID: String? = nil) {
+        self.stackID = stackID; self.stackName = stackName; self.runID = runID
+        self.state = state; self.signal = signal; self.url = url; self.pullRequestID = pullRequestID
+    }
+}
+
+public struct GitHubSnapshot: Sendable {
+    public var login: String
+    public var open: [PullRequest]
+    public var recentlyClosed: [PullRequest]
+    public init(login: String, open: [PullRequest], recentlyClosed: [PullRequest] = []) {
+        self.login = login; self.open = open; self.recentlyClosed = recentlyClosed
+    }
+}
+
+public enum MonitorSummary {
+    public static func signal(prs: [PullRequest], runs: [StackRun], hasError: Bool) -> Signal {
+        let signals = prs.map(\.signal) + runs.map(\.signal)
+        if signals.contains(.failure) { return .failure }
+        if hasError || signals.contains(where: { [.waiting, .running, .unknown].contains($0) }) { return .waiting }
+        return signals.isEmpty ? .idle : .success
+    }
+    // IDs and states only: ordering and timestamps must not trigger sounds.
+    public static func fingerprint(prs: [PullRequest], runs: [StackRun]) -> String {
+        let prStates = prs.map { pr in
+            pr.id + ":" + pr.reviewDecision + ":" + String(pr.isDraft) + ":" +
+            pr.checks.map { $0.id + ":" + $0.signal.rawValue + ":" + $0.detail }.sorted().joined(separator: ",")
+        }
+        return (prStates + runs.map { $0.id + ":" + $0.state }).sorted().joined(separator: "|")
+    }
+}
+
+public enum APIError: LocalizedError {
+    case message(String)
+    public var errorDescription: String? { if case let .message(text) = self { return text }; return nil }
+}
+
+public enum GraphQL {
+    public static func request(endpoint: URL, token: String?, query: String,
+                               variables: [String: Any] = [:], session: URLSession = .shared) async throws -> [String: Any] {
+        var request = URLRequest(url: endpoint)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 30
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("PRMonitor", forHTTPHeaderField: "User-Agent")
+        if let token { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        request.httpBody = try JSONSerialization.data(withJSONObject: ["query": query, "variables": variables])
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else { throw APIError.message("Invalid API response.") }
+        guard (200..<300).contains(http.statusCode) else {
+            let hint = http.statusCode == 403 || http.statusCode == 429 ? " Check access permissions or API rate limits." : ""
+            throw APIError.message("API returned HTTP \(http.statusCode).\(hint)")
+        }
+        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw APIError.message("Invalid GraphQL response.")
+        }
+        if let errors = object["errors"] as? [[String: Any]], !errors.isEmpty {
+            throw APIError.message(errors.compactMap { $0["message"] as? String }.joined(separator: "; "))
+        }
+        guard let result = object["data"] as? [String: Any] else { throw APIError.message("GraphQL response has no data.") }
+        return result
+    }
+}

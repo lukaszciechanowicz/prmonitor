@@ -1,0 +1,191 @@
+import AppKit
+import Combine
+import PRMonitorCore
+import ServiceManagement
+
+@MainActor
+final class MonitorStore: ObservableObject {
+    @Published private(set) var configuration: Configuration
+    @Published private(set) var prs: [PullRequest] = []
+    @Published private(set) var runs: [StackRun] = []
+    @Published private(set) var errors: [String] = []
+    @Published private(set) var login = ""
+    @Published private(set) var lastUpdated: Date?
+    @Published private(set) var isRefreshing = false
+    @Published private(set) var paused = false
+    @Published private(set) var needsSetup = false
+    var openSettings: (() -> Void)?
+    private var loop: Task<Void, Never>?
+    private var manual: Task<Void, Never>?
+    private var generation = UUID()
+    private var previousFingerprint: String?
+    private var click: NSSound?
+    private let defaults: UserDefaults
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        if let data = defaults.data(forKey: "configuration"), let saved = try? JSONDecoder().decode(Configuration.self, from: data) {
+            configuration = saved
+        } else { configuration = Configuration() }
+        click = Self.makeClick()
+    }
+    var signal: Signal { MonitorSummary.signal(prs: prs, runs: runs, hasError: !errors.isEmpty) }
+    var statusText: String {
+        if paused { return "Checks paused" }
+        if isRefreshing { return "Checking…" }
+        if needsSetup { return "Connect your GitHub account" }
+        if !errors.isEmpty { return "Could not refresh · showing last known data" }
+        if prs.isEmpty && runs.isEmpty { return "No open pull requests or stacks needing attention" }
+        return "\(prs.count) open PRs · \(runs.count) Spacelift runs"
+    }
+    func start() { restart() }
+    func restart() {
+        loop?.cancel(); manual?.cancel()
+        generation = UUID(); isRefreshing = false
+        guard !paused else { return }
+        loop = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                await self.refresh()
+                do { try await Task.sleep(for: .seconds(self.configuration.interval)) }
+                catch { return }
+            }
+        }
+    }
+    func refreshNow() {
+        guard !paused, !isRefreshing else { return }
+        manual = Task { await refresh() }
+    }
+    func togglePause() {
+        paused.toggle()
+        restart()
+    }
+    func save(_ value: Configuration, githubToken: String, spaceliftSecret: String,
+              spaceliftSession: String?) async throws {
+        try value.validate()
+        let token = githubToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        if value.githubAuth == .browser {
+            _ = try await GitHubBrowserLogin().existingToken()
+        } else if token.isEmpty {
+            throw ConfigurationError.invalid("Enter a GitHub token or sign in with your browser.")
+        }
+        var session = ""
+        if value.spaceliftEnabled {
+            if value.spaceliftAuth == .browser {
+                let endpoint = try value.spaceliftEndpoint()
+                session = try spaceliftSession ?? CredentialStore.read(CredentialStore.sessionAccount(endpoint: endpoint))
+                guard !session.isEmpty else { throw ConfigurationError.invalid("Sign in to Spacelift in your browser first.") }
+            } else if spaceliftSecret.isEmpty {
+                throw ConfigurationError.invalid("Enter the Spacelift API key secret.")
+            }
+        }
+        if value.launchAtLogin != (SMAppService.mainApp.status == .enabled) {
+            if value.launchAtLogin { try SMAppService.mainApp.register() }
+            else { try await SMAppService.mainApp.unregister() }
+        }
+        if value.githubAuth == .token { try CredentialStore.save(token, account: "github") }
+        if value.spaceliftAuth == .apiKey { try CredentialStore.save(spaceliftSecret, account: "spacelift") }
+        if value.spaceliftEnabled && value.spaceliftAuth == .browser {
+            try CredentialStore.save(session, account: CredentialStore.sessionAccount(endpoint: value.spaceliftEndpoint()))
+        }
+        let scopeChanged = configuration.repositories != value.repositories || configuration.spaceliftURL != value.spaceliftURL
+            || configuration.githubAuth != value.githubAuth
+        configuration = value
+        defaults.set(try JSONEncoder().encode(value), forKey: "configuration")
+        if scopeChanged { prs = []; runs = []; login = ""; lastUpdated = nil }
+        if !value.spaceliftEnabled { runs = [] }
+        errors = []; needsSetup = false; previousFingerprint = nil
+        restart()
+    }
+    func resetStackLinks() {
+        for key in defaults.dictionaryRepresentation().keys where key.hasPrefix("stacks:") || key.hasPrefix("stackPRs:") {
+            defaults.removeObject(forKey: key)
+        }
+        runs = []
+        restart()
+    }
+    private func refresh() async {
+        guard !isRefreshing, !paused else { return }
+        isRefreshing = true
+        let current = generation
+        defer { if current == generation { isRefreshing = false } }
+        var nextErrors: [String] = []
+        do {
+            let token: String
+            if configuration.githubAuth == .browser { token = try await GitHubBrowserLogin().existingToken() }
+            else { token = try CredentialStore.read("github") }
+            guard !token.isEmpty else {
+                needsSetup = true
+                errors = []
+                return
+            }
+            needsSetup = false
+            let snapshot = try await GitHubClient(token: token).fetch(
+                repositories: configuration.repositoryList, includeRecentlyClosed: configuration.spaceliftEnabled)
+            try Task.checkCancellation()
+            guard current == generation else { return }
+            prs = snapshot.open; login = snapshot.login
+            if configuration.spaceliftEnabled {
+                do {
+                    let endpoint = try configuration.spaceliftEndpoint()
+                    let client: SpaceliftClient
+                    if configuration.spaceliftAuth == .browser {
+                        let session = try CredentialStore.read(CredentialStore.sessionAccount(endpoint: endpoint))
+                        guard !session.isEmpty else { throw ConfigurationError.invalid("Sign in to Spacelift in Settings.") }
+                        client = SpaceliftClient(endpoint: endpoint, bearerToken: session)
+                    } else {
+                        let secret = try CredentialStore.read("spacelift")
+                        guard !secret.isEmpty else { throw ConfigurationError.invalid("Spacelift API secret is missing.") }
+                        client = SpaceliftClient(endpoint: endpoint, keyID: configuration.spaceliftKeyID, keySecret: secret)
+                    }
+                    let scope = endpoint.absoluteString + "|" + login + "|" + configuration.repositoryList.joined(separator: ",")
+                    let tracked = Set(defaults.stringArray(forKey: "stacks:" + scope) ?? [])
+                    let saved = defaults.data(forKey: "stackPRs:" + scope)
+                        .flatMap { try? JSONDecoder().decode([PullRequest].self, from: $0) } ?? []
+                    let correlations = StackAssociations.prepare(current: snapshot.open + snapshot.recentlyClosed, saved: saved)
+                    let allRuns = try await client.fetch(pullRequests: correlations, trackedStackIDs: tracked)
+                    try Task.checkCancellation()
+                    guard current == generation else { return }
+                    defaults.set(Array(tracked.union(allRuns.map(\.stackID))).sorted(), forKey: "stacks:" + scope)
+                    defaults.set(try JSONEncoder().encode(StackAssociations.unresolved(prs: correlations, runs: allRuns)),
+                                 forKey: "stackPRs:" + scope)
+                    runs = allRuns.filter { $0.signal != .success && $0.signal != .idle }
+                } catch is CancellationError { return }
+                catch { nextErrors.append("Spacelift: \(error.localizedDescription)") }
+            } else { runs = [] }
+            lastUpdated = Date()
+        } catch is CancellationError { return }
+        catch { nextErrors.append("GitHub: \(error.localizedDescription)") }
+        guard current == generation, !Task.isCancelled else { return }
+        errors = nextErrors
+        let fingerprint = MonitorSummary.fingerprint(prs: prs, runs: runs) + ":error=\(!errors.isEmpty)"
+        if let previousFingerprint, previousFingerprint != fingerprint, configuration.sound { click?.play() }
+        previousFingerprint = fingerprint
+    }
+    // A short, tapered, low-amplitude click; no loud system alert sound.
+    private static func makeClick() -> NSSound? {
+        let rate = 22050
+        let count = 440
+        var pcm = Data()
+        func append<T: FixedWidthInteger>(_ value: T, to data: inout Data) {
+            var little = value.littleEndian
+            withUnsafeBytes(of: &little) { data.append(contentsOf: $0) }
+        }
+        for i in 0..<count {
+            let t = Double(i) / Double(rate)
+            let envelope = pow(1 - Double(i) / Double(count), 4)
+            let sample = Int16(sin(t * 2 * .pi * 1400) * envelope * 1600)
+            append(sample, to: &pcm)
+        }
+        var wav = Data("RIFF".utf8)
+        append(UInt32(36 + pcm.count), to: &wav)
+        wav.append(Data("WAVEfmt ".utf8))
+        append(UInt32(16), to: &wav); append(UInt16(1), to: &wav); append(UInt16(1), to: &wav)
+        append(UInt32(rate), to: &wav); append(UInt32(rate * 2), to: &wav)
+        append(UInt16(2), to: &wav); append(UInt16(16), to: &wav)
+        wav.append(Data("data".utf8)); append(UInt32(pcm.count), to: &wav); wav.append(pcm)
+        let sound = NSSound(data: wav)
+        sound?.volume = 0.18
+        return sound
+    }
+}

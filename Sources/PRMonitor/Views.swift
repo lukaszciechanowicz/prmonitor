@@ -74,12 +74,12 @@ struct MonitorView: View {
             }
             Picker("Show", selection: $filter) {
                 ForEach(MonitorListFilter.allCases) { choice in
-                    Text(choice.title).tag(choice)
+                    Text("\(choice.title) (\(list.counts[choice]))").tag(choice)
                 }
-            }.pickerStyle(.segmented).labelsHidden()
+            }.pickerStyle(.segmented).controlSize(.small).labelsHidden()
                 .accessibilityLabel("Pull request filter")
                 .accessibilityIdentifier("monitor-list-filter")
-                .help("Filters the list only; the menu bar icon still covers all monitored items.")
+                .help("Counts cover PRs only. Filters change the list, not the overall menu bar status.")
                 .padding(.horizontal, 16).padding(.bottom, 10)
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
@@ -126,6 +126,7 @@ struct MonitorView: View {
                 if let date = store.lastUpdated {
                     Text(date, style: .time).font(.caption).foregroundStyle(.secondary).help("Last GitHub refresh")
                 }
+                Button("About") { store.openAbout?() }
                 Button("Quit") { NSApplication.shared.terminate(nil) }
             }.font(.caption).padding(12)
         }.frame(width: 460, height: maximumHeight)
@@ -259,7 +260,7 @@ struct SettingsView: View {
                         Text("Uses the official GitHub CLI (brew install gh). Complete the device authorization in your browser and choose your organization's SSO/Okta login when prompted. Organization approval of GitHub CLI may be required.")
                             .font(.caption).foregroundStyle(.secondary)
                     } else {
-                        SecureField("GitHub token", text: $githubToken)
+                        SecureField("GitHub token", text: $githubToken, prompt: Text("Leave blank to keep saved token"))
                         HStack {
                             Button("Import from GitHub CLI") { authenticationRequest = .importGitHub }
                                 .disabled(authenticationRequest != nil || saving)
@@ -308,7 +309,7 @@ struct SettingsView: View {
                                 .font(.caption).foregroundStyle(.secondary)
                         } else {
                             TextField("API key ID", text: $value.spaceliftKeyID)
-                            SecureField("API key secret", text: $spaceliftSecret)
+                            SecureField("API key secret", text: $spaceliftSecret, prompt: Text("Leave blank to keep saved secret"))
                         }
                         Text("Linked stacks remain monitored after merge. Waiting states mean a reaction is needed, not that only you can approve. This app never approves or applies changes.")
                             .font(.caption).foregroundStyle(.secondary)
@@ -320,6 +321,12 @@ struct SettingsView: View {
                 Section {
                     Text("API tokens, keys and Spacelift sessions are stored in macOS Keychain. Browser GitHub sign-in uses GitHub CLI's credential storage. No browser cookies or Okta passwords are read.")
                         .font(.caption).foregroundStyle(.secondary)
+                    if store.credentialAccessRequired {
+                        Button("Retry Keychain access") { store.retryCredentialAccess() }
+                            .disabled(authenticationRequest != nil || saving)
+                        Text("Denied requests are not repeated automatically. Retry to allow access to the saved credential.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                 }
             }.formStyle(.grouped)
             if authenticationRequest != nil {
@@ -368,10 +375,6 @@ struct SettingsView: View {
         .task {
             guard !loaded else { return }; loaded = true
             value.launchAtLogin = SMAppService.mainApp.status == .enabled
-            do {
-                githubToken = try CredentialStore.read("github")
-                spaceliftSecret = try CredentialStore.read("spacelift")
-            } catch { self.error = error.localizedDescription }
         }
         .onChange(of: value.spaceliftURL) { _, _ in
             authenticationRequest = nil

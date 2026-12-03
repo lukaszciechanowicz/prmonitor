@@ -1,6 +1,5 @@
 import AppKit
 import Foundation
-import Security
 import ServiceManagement
 
 enum GitHubAuthentication: String, Codable {
@@ -66,42 +65,4 @@ enum ConfigurationError: LocalizedError {
     var errorDescription: String? { if case let .invalid(message) = self { return message }; return nil }
 }
 
-enum CredentialStore {
-    private static let service = "io.prmonitor.credentials"
-    static func sessionAccount(endpoint: URL) -> String { "spacelift-session:" + endpoint.absoluteString }
-    static func read(_ account: String) throws -> String {
-        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service, kSecAttrAccount as String: account,
-            kSecReturnData as String: true, kSecMatchLimit as String: kSecMatchLimitOne]
-        var result: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        if status == errSecItemNotFound { return "" }
-        guard status == errSecSuccess, let data = result as? Data, let value = String(data: data, encoding: .utf8) else {
-            throw ConfigurationError.invalid("Keychain read failed (\(status)).")
-        }
-        return value
-    }
-    static func save(_ value: String, account: String) throws {
-        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service, kSecAttrAccount as String: account]
-        if value.isEmpty {
-            let status = SecItemDelete(query as CFDictionary)
-            guard status == errSecSuccess || status == errSecItemNotFound else {
-                throw ConfigurationError.invalid("Keychain delete failed (\(status)).")
-            }
-            return
-        }
-        let data = Data(value.utf8)
-        let status = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
-        if status == errSecItemNotFound {
-            var item = query
-            item[kSecValueData as String] = data
-            item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-            let result = SecItemAdd(item as CFDictionary, nil)
-            guard result == errSecSuccess else { throw ConfigurationError.invalid("Keychain save failed (\(result)).") }
-        } else if status != errSecSuccess {
-            throw ConfigurationError.invalid("Keychain update failed (\(status)).")
-        }
-    }
-}
 

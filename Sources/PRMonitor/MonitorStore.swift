@@ -16,14 +16,17 @@ final class MonitorStore: ObservableObject {
     @Published private(set) var paused = false
     @Published private(set) var needsSetup = false
     var openSettings: (() -> Void)?
+    var openAbout: (() -> Void)?
     private var loop: Task<Void, Never>?
     private var githubBackoff = GitHubBackoffPolicy()
     private var generation = UUID()
     private var previousFingerprint: String?
     private var click: NSSound?
     private let defaults: UserDefaults
+    private let credentials: CredentialStore
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults = .standard, credentials: CredentialStore? = nil) {
+        self.credentials = credentials ?? .shared
         self.defaults = defaults
         if let data = defaults.data(forKey: "configuration"), let saved = try? JSONDecoder().decode(Configuration.self, from: data) {
             configuration = saved
@@ -38,6 +41,17 @@ final class MonitorStore: ObservableObject {
         if !errors.isEmpty { return "Could not refresh · showing last known data" }
         if prs.isEmpty && runs.isEmpty { return "No open pull requests or stacks needing attention" }
         return "\(prs.count) open PRs · \(runs.count) Spacelift runs"
+    }
+    var credentialAccessRequired: Bool {
+        if configuration.githubAuth == .token && credentials.failedRead("github") { return true }
+        guard configuration.spaceliftEnabled else { return false }
+        if configuration.spaceliftAuth == .apiKey { return credentials.failedRead("spacelift") }
+        guard let endpoint = try? configuration.spaceliftEndpoint() else { return false }
+        return credentials.failedRead(CredentialStore.sessionAccount(endpoint: endpoint))
+    }
+    func retryCredentialAccess() {
+        credentials.retryFailedReads()
+        restart()
     }
     var canRefresh: Bool {
         githubBackoff.canAttempt(at: Date(), paused: paused, isRefreshing: isRefreshing)
@@ -82,26 +96,33 @@ final class MonitorStore: ObservableObject {
         if value.githubAuth == .browser {
             _ = try await GitHubBrowserLogin().existingToken()
         } else if token.isEmpty {
-            throw ConfigurationError.invalid("Enter a GitHub token or sign in with your browser.")
+            guard try !credentials.read("github").isEmpty else {
+                throw ConfigurationError.invalid("Enter a GitHub token or sign in with your browser.")
+            }
         }
-        var session = ""
+        var sessionAccount: String?
         if value.spaceliftEnabled {
             if value.spaceliftAuth == .browser {
-                let endpoint = try value.spaceliftEndpoint()
-                session = try spaceliftSession ?? CredentialStore.read(CredentialStore.sessionAccount(endpoint: endpoint))
+                let account = CredentialStore.sessionAccount(endpoint: try value.spaceliftEndpoint())
+                sessionAccount = account
+                let session = try spaceliftSession ?? credentials.read(account)
                 guard !session.isEmpty else { throw ConfigurationError.invalid("Sign in to Spacelift in your browser first.") }
             } else if spaceliftSecret.isEmpty {
-                throw ConfigurationError.invalid("Enter the Spacelift API key secret.")
+                guard try !credentials.read("spacelift").isEmpty else {
+                    throw ConfigurationError.invalid("Enter the Spacelift API key secret.")
+                }
             }
         }
         if value.launchAtLogin != (SMAppService.mainApp.status == .enabled) {
             if value.launchAtLogin { try SMAppService.mainApp.register() }
             else { try await SMAppService.mainApp.unregister() }
         }
-        if value.githubAuth == .token { try CredentialStore.save(token, account: "github") }
-        if value.spaceliftAuth == .apiKey { try CredentialStore.save(spaceliftSecret, account: "spacelift") }
-        if value.spaceliftEnabled && value.spaceliftAuth == .browser {
-            try CredentialStore.save(session, account: CredentialStore.sessionAccount(endpoint: value.spaceliftEndpoint()))
+        if value.githubAuth == .token && !token.isEmpty { try credentials.save(token, account: "github") }
+        if value.spaceliftEnabled && value.spaceliftAuth == .apiKey && !spaceliftSecret.isEmpty {
+            try credentials.save(spaceliftSecret, account: "spacelift")
+        }
+        if let account = sessionAccount, let session = spaceliftSession {
+            try credentials.save(session, account: account)
         }
         let scopeChanged = configuration.repositories != value.repositories || configuration.spaceliftURL != value.spaceliftURL
             || configuration.githubAuth != value.githubAuth
@@ -130,7 +151,7 @@ final class MonitorStore: ObservableObject {
         do {
             let token: String
             if configuration.githubAuth == .browser { token = try await GitHubBrowserLogin().existingToken() }
-            else { token = try CredentialStore.read("github") }
+            else { token = try credentials.read("github") }
             guard !token.isEmpty else {
                 needsSetup = true
                 errors = []
@@ -153,11 +174,11 @@ final class MonitorStore: ObservableObject {
                     let endpoint = try configuration.spaceliftEndpoint()
                     let client: SpaceliftClient
                     if configuration.spaceliftAuth == .browser {
-                        let session = try CredentialStore.read(CredentialStore.sessionAccount(endpoint: endpoint))
+                        let session = try credentials.read(CredentialStore.sessionAccount(endpoint: endpoint))
                         guard !session.isEmpty else { throw ConfigurationError.invalid("Sign in to Spacelift in Settings.") }
                         client = SpaceliftClient(endpoint: endpoint, bearerToken: session)
                     } else {
-                        let secret = try CredentialStore.read("spacelift")
+                        let secret = try credentials.read("spacelift")
                         guard !secret.isEmpty else { throw ConfigurationError.invalid("Spacelift API secret is missing.") }
                         client = SpaceliftClient(endpoint: endpoint, keyID: configuration.spaceliftKeyID, keySecret: secret)
                     }

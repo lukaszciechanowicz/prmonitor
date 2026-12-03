@@ -27,6 +27,20 @@ enum MonitorListFilter: String, CaseIterable, Identifiable {
 }
 
 struct MonitorList {
+    struct Counts: Equatable {
+        let all: Int
+        let needsAttention: Int
+        let healthy: Int
+
+        subscript(_ filter: MonitorListFilter) -> Int {
+            switch filter {
+            case .all: return all
+            case .needsAttention: return needsAttention
+            case .healthy: return healthy
+            }
+        }
+    }
+
     struct Row: Identifiable, Equatable {
         let pr: PullRequest
         let runs: [StackRun]
@@ -47,6 +61,7 @@ struct MonitorList {
 
     let prs: [Row]
     let otherRuns: [StackRun]
+    let counts: Counts
 
     var isEmpty: Bool { prs.isEmpty && otherRuns.isEmpty }
 
@@ -61,10 +76,20 @@ struct MonitorList {
                 otherRuns.append(run)
             }
         }
+        var needsAttention = 0
+        var healthy = 0
         self.prs = prs.compactMap { pr in
             let row = Row(pr: pr, runs: linkedRuns[pr.id] ?? [])
-            return filter == .all || filter.matches(row.signal) ? row : nil
+            let signal = row.signal
+            if MonitorListFilter.needsAttention.matches(signal) {
+                needsAttention += 1
+            }
+            if MonitorListFilter.healthy.matches(signal) {
+                healthy += 1
+            }
+            return filter.matches(signal) ? row : nil
         }
         self.otherRuns = otherRuns
+        self.counts = Counts(all: prs.count, needsAttention: needsAttention, healthy: healthy)
     }
 }

@@ -46,6 +46,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         monitorController = NSHostingController(rootView: MonitorView(store: store))
         popover.contentViewController = monitorController
         store.openSettings = { [weak self] in self?.showSettings() }
+        store.openAbout = { [weak self] in self?.showAbout() }
         subscription = store.objectWillChange.sink { [weak self] in
             DispatchQueue.main.async { self?.updateStatus() }
         }
@@ -63,6 +64,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func installMainMenu() {
         let menu = NSMenu()
         let application = NSMenu(title: "PRMonitor")
+        let about = application.addItem(withTitle: "About PRMonitor",
+            action: #selector(showAbout), keyEquivalent: "")
+        about.target = self
+        application.addItem(.separator())
         application.addItem(withTitle: "Quit PRMonitor",
             action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         menu.addItem(withTitle: "PRMonitor", action: nil, keyEquivalent: "").submenu = application
@@ -137,6 +142,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             menu.addItem(.separator())
             let settings = NSMenuItem(title: "Settings…", action: #selector(showSettings), keyEquivalent: ",")
             settings.target = self; menu.addItem(settings)
+            let about = NSMenuItem(title: "About PRMonitor", action: #selector(showAbout), keyEquivalent: "")
+            about.target = self; menu.addItem(about)
             let quit = NSMenuItem(title: "Quit PRMonitor", action: #selector(quit), keyEquivalent: "q")
             quit.target = self; menu.addItem(quit)
             menu.autoenablesItems = false
@@ -157,6 +164,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func pauseChecks() { store.togglePause() }
     @objc private func refreshChecks() { store.refreshNow() }
     @objc private func quit() { NSApp.terminate(nil) }
+    @objc private func showAbout() {
+        popover.performClose(nil)
+        let font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
+        let credits = NSMutableAttributedString(string: "PRMonitor on GitHub", attributes: [
+            .font: font,
+            .link: "https://github.com/lukaszciechanowicz/prmonitor"
+        ])
+        credits.append(NSAttributedString(
+            string: "\n\n“You have to turn sadness into anger, and anger into pull requests.”\n",
+            attributes: [.font: NSFont.boldSystemFont(ofSize: NSFont.systemFontSize)]))
+        credits.append(NSAttributedString(string: "— ", attributes: [.font: font]))
+        credits.append(NSAttributedString(string: "Maciek", attributes: [
+            .font: font,
+            .link: "https://maciek.lewkowi.cz/"
+        ]))
+        NSApp.activate(ignoringOtherApps: true)
+        NSApp.orderFrontStandardAboutPanel(options: [.credits: credits])
+    }
     @objc private func showSettings() {
         popover.performClose(nil)
         if let settingsWindow, settingsWindow.isVisible {

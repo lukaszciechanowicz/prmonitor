@@ -133,6 +133,52 @@ import Testing
         #expect(list.isEmpty)
     }
 
+    @Test(arguments: MonitorListFilter.allCases)
+    func countsAllPullRequestsUsingLinkedSignalsRegardlessOfSelectedFilter(filter: MonitorListFilter) {
+        let waitingReview = pr(1, approved: false)
+        let failedCI = pr(2, checks: [.failure])
+        let waitingSpacelift = pr(3, checks: [.success])
+        let healthy = (4...17).map { pr($0, checks: [.success]) }
+        let requests = [waitingReview, failedCI, waitingSpacelift] + healthy
+        let linkedWaiting = run("linked-waiting", signal: .waiting, prID: waitingSpacelift.id)
+        let standaloneFailure = run("postmerge-failure", signal: .failure, prID: "org/repo#merged")
+        let standaloneSuccess = run("postmerge-success", signal: .success)
+        let runs = [standaloneFailure, linkedWaiting, standaloneSuccess]
+        let list = MonitorList(prs: requests, runs: runs, filter: filter)
+
+        #expect(list.counts == MonitorList.Counts(all: 17, needsAttention: 3, healthy: 14))
+        #expect(list.counts[.all] == 17)
+        #expect(list.counts[.needsAttention] == 3)
+        #expect(list.counts[.healthy] == 14)
+        switch filter {
+        case .all:
+            #expect(list.prs.map(\.pr) == requests)
+            #expect(list.otherRuns == [standaloneFailure, standaloneSuccess])
+        case .needsAttention:
+            #expect(list.prs.map(\.pr) == [waitingReview, failedCI, waitingSpacelift])
+            #expect(list.otherRuns == [standaloneFailure])
+        case .healthy:
+            #expect(list.prs.map(\.pr) == healthy)
+            #expect(list.otherRuns == [standaloneSuccess])
+        }
+    }
+
+    @Test(arguments: MonitorListFilter.allCases)
+    func standaloneRunsKeepListNonemptyWithoutIncreasingPullRequestCounts(filter: MonitorListFilter) {
+        let waiting = run("postmerge-waiting", signal: .waiting, prID: "org/repo#merged")
+        let success = run("postmerge-success", signal: .success)
+        let list = MonitorList(prs: [], runs: [waiting, success], filter: filter)
+
+        #expect(list.counts == MonitorList.Counts(all: 0, needsAttention: 0, healthy: 0))
+        #expect(list.prs.isEmpty)
+        #expect(!list.isEmpty)
+        switch filter {
+        case .all: #expect(list.otherRuns == [waiting, success])
+        case .needsAttention: #expect(list.otherRuns == [waiting])
+        case .healthy: #expect(list.otherRuns == [success])
+        }
+    }
+
     private func pr(_ number: Int, approved: Bool = true, checks: [Signal] = []) -> PullRequest {
         PullRequest(
             repository: "org/repo", number: number, title: "Change \(number)",

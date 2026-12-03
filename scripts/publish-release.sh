@@ -88,7 +88,7 @@ cask "prmonitor" do
   homepage "https://github.com/$repo"
 
   depends_on arch: :arm64
-  depends_on macos: ">= :sonoma"
+  depends_on macos: :sonoma
   depends_on formula: "gh"
 
   container type: :zip

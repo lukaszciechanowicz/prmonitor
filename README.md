@@ -4,6 +4,7 @@ Your GitHub PRs and Spacelift stacks in the macOS menu bar—even after merge. W
 
 ```sh
 brew tap lukaszciechanowicz/prmonitor https://github.com/lukaszciechanowicz/prmonitor.git
+brew trust --cask lukaszciechanowicz/prmonitor/prmonitor
 brew install --cask lukaszciechanowicz/prmonitor/prmonitor
 # Update:
 brew update && brew upgrade --cask lukaszciechanowicz/prmonitor/prmonitor

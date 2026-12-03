@@ -1,11 +1,11 @@
 cask "prmonitor" do
-  version "1.0.3"
-  sha256 "735313e59244161b0a96d477282e8b1fc9734abea01917caf051dea87faf1adf"
+  version "1.0.4"
+  sha256 "4b55e7986f7adca3b7475684f31ade17d7a36d3230d810f0242e75a7ce7c6a6f"
 
   if ENV["HOMEBREW_GITHUB_API_TOKEN"].to_s.empty?
     url "https://github.com/lukaszciechanowicz/prmonitor/releases/download/v#{version}/PRMonitor-#{version}-arm64.zip"
   else
-    url "https://api.github.com/repos/lukaszciechanowicz/prmonitor/releases/assets/829368320",
+    url "https://api.github.com/repos/lukaszciechanowicz/prmonitor/releases/assets/829493128",
         header: [
           "Accept: application/octet-stream",
           "Authorization: Bearer #{ENV.fetch("HOMEBREW_GITHUB_API_TOKEN")}",

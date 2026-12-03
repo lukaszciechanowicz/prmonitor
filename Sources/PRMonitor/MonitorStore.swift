@@ -125,6 +125,10 @@ final class MonitorStore: ObservableObject {
             try Task.checkCancellation()
             guard current == generation else { return }
             prs = snapshot.open; login = snapshot.login
+            runs.removeAll { run in
+                guard let id = run.pullRequestID else { return false }
+                return snapshot.ignoredDraftIDs.contains(id)
+            }
             if configuration.spaceliftEnabled {
                 do {
                     let endpoint = try configuration.spaceliftEndpoint()
@@ -142,7 +146,8 @@ final class MonitorStore: ObservableObject {
                     let tracked = Set(defaults.stringArray(forKey: "stacks:" + scope) ?? [])
                     let saved = defaults.data(forKey: "stackPRs:" + scope)
                         .flatMap { try? JSONDecoder().decode([PullRequest].self, from: $0) } ?? []
-                    let correlations = StackAssociations.prepare(current: snapshot.open + snapshot.recentlyClosed, saved: saved)
+                    let correlations = StackAssociations.prepare(current: snapshot.open + snapshot.recentlyClosed,
+                                                                 saved: saved, ignoredDraftIDs: snapshot.ignoredDraftIDs)
                     let allRuns = try await client.fetch(pullRequests: correlations, trackedStackIDs: tracked)
                     try Task.checkCancellation()
                     guard current == generation else { return }

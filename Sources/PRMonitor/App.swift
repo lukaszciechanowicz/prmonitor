@@ -24,9 +24,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var subscription: AnyCancellable?
     private var visualState = ""
     private lazy var mark: NSImage = {
-        let assets = Bundle.main.url(forResource: "PRMonitor_PRMonitor", withExtension: "bundle")
-            .flatMap { Bundle(url: $0) } ?? Bundle.module
-        guard let url = assets.url(forResource: "github-mark", withExtension: "svg"),
+        guard let url = Bundle.main.url(forResource: "github-mark", withExtension: "svg"),
               let image = NSImage(contentsOf: url) else {
             fatalError("Bundled GitHub mark could not be loaded.")
         }

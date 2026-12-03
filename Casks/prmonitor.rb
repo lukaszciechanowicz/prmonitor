@@ -23,7 +23,6 @@ cask "prmonitor" do
   app "PRMonitor.app"
 
   caveats <<~EOS
-    Public releases need no token. Private downloads require HOMEBREW_GITHUB_API_TOKEN with read access to lukaszciechanowicz/prmonitor.
     Ad-hoc signing is not Developer ID signing or notarization. Gatekeeper remains enabled;
     macOS may require explicit approval in System Settings > Privacy & Security after opening the app.
   EOS

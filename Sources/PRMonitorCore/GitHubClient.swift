@@ -16,11 +16,14 @@ public struct GitHubClient {
         let login = viewer.viewer.login
         let open = try await search(login: login, scopes: scopes, state: "is:open")
         var closed: [PullRequest] = []
+        var ignoredDraftIDs = open.ignoredDraftIDs
         if includeRecentlyClosed {
             let cutoff = ISO8601DateFormatter().string(from: Date().addingTimeInterval(-30 * 24 * 60 * 60))
-            closed = try await search(login: login, scopes: scopes, state: "is:closed closed:>=\(cutoff)")
+            let result = try await search(login: login, scopes: scopes, state: "is:closed closed:>=\(cutoff)")
+            closed = result.prs
+            ignoredDraftIDs.formUnion(result.ignoredDraftIDs)
         }
-        return GitHubSnapshot(login: login, open: open, recentlyClosed: closed)
+        return GitHubSnapshot(login: login, open: open.prs, recentlyClosed: closed, ignoredDraftIDs: ignoredDraftIDs)
     }
 
     private func repositoryScopes(_ repositories: [String]) throws -> [String] {
@@ -43,9 +46,10 @@ public struct GitHubClient {
         return scopes.isEmpty ? [""] : scopes
     }
 
-    private func search(login: String, scopes: [String], state: String) async throws -> [PullRequest] {
+    private func search(login: String, scopes: [String], state: String) async throws -> (prs: [PullRequest], ignoredDraftIDs: Set<String>) {
         var result: [PullRequest] = []
         var seenPRs = Set<String>()
+        var ignoredDraftIDs = Set<String>()
         for scope in scopes {
             let query = "is:pr author:\(login) \(state) \(scope) sort:created-asc"
             var cursor: String?
@@ -64,6 +68,10 @@ public struct GitHubClient {
                 for node in page.nodes {
                     guard let node else { throw Self.incompleteResponse }
                     let id = "\(node.repository.nameWithOwner)#\(node.number)"
+                    if node.isDraft {
+                        ignoredDraftIDs.insert(id)
+                        continue
+                    }
                     if seenPRs.insert(id.lowercased()).inserted {
                         result.append(try await pullRequest(node))
                     }
@@ -72,7 +80,7 @@ public struct GitHubClient {
                 cursor = try page.pageInfo.nextCursor(seen: &cursors)
             } while cursor != nil
         }
-        return result.sorted { $0.id.lowercased() < $1.id.lowercased() }
+        return (result.sorted { $0.id.lowercased() < $1.id.lowercased() }, ignoredDraftIDs)
     }
 
     private func pullRequest(_ node: PRNode) async throws -> PullRequest {

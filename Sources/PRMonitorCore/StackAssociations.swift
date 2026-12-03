@@ -2,14 +2,14 @@ import Foundation
 
 /// Keeps only the correlation metadata needed by unresolved proposed runs.
 public enum StackAssociations {
-    public static func prepare(current: [PullRequest], saved: [PullRequest]) -> [PullRequest] {
+    public static func prepare(current: [PullRequest], saved: [PullRequest], ignoredDraftIDs: Set<String>) -> [PullRequest] {
         var indexed: [String: PullRequest] = [:]
-        for var pr in saved {
+        for var pr in saved where !ignoredDraftIDs.contains(pr.id) {
             // Absence from the authoritative open list must not resurrect old failures.
             pr.state = "CLOSED"
             indexed[pr.id] = pr
         }
-        for pr in current { indexed[pr.id] = pr }
+        for pr in current where !ignoredDraftIDs.contains(pr.id) { indexed[pr.id] = pr }
         return indexed.values.sorted { $0.id < $1.id }
     }
 

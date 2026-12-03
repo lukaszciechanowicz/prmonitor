@@ -1,6 +1,6 @@
 # PRMonitor
 
-My GitHub PRs and Spacelift stacks status monitor—keeping an eye on things from the macOS menu bar, even after merge.
+My GitHub PRs and Spacelift stacks status monitor—keeping an eye on things from the macOS menu bar, even after merge. Draft PRs are ignored.
 
 ![Idle](assets/status/github-idle.svg) idle · ![Waiting](assets/status/github-waiting.svg) waiting · ![Approved](assets/status/github-approved.svg) approved · ![Failed](assets/status/github-failed.svg) failed.
 

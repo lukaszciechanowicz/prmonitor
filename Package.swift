@@ -7,7 +7,7 @@ let package = Package(
     products: [.executable(name: "PRMonitor", targets: ["PRMonitor"])],
     targets: [
         .target(name: "PRMonitorCore"),
-        .executableTarget(name: "PRMonitor", dependencies: ["PRMonitorCore"], resources: [.process("Resources")]),
+        .executableTarget(name: "PRMonitor", dependencies: ["PRMonitorCore"], exclude: ["Resources"]),
         .testTarget(name: "PRMonitorCoreTests", dependencies: ["PRMonitorCore"]),
         .testTarget(name: "PRMonitorAppTests", dependencies: ["PRMonitor"])
     ],

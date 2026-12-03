@@ -68,8 +68,10 @@ public struct GitHubSnapshot: Sendable {
     public var login: String
     public var open: [PullRequest]
     public var recentlyClosed: [PullRequest]
-    public init(login: String, open: [PullRequest], recentlyClosed: [PullRequest] = []) {
+    public var ignoredDraftIDs: Set<String>
+    public init(login: String, open: [PullRequest], recentlyClosed: [PullRequest] = [], ignoredDraftIDs: Set<String> = []) {
         self.login = login; self.open = open; self.recentlyClosed = recentlyClosed
+        self.ignoredDraftIDs = ignoredDraftIDs
     }
 }
 

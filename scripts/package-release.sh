@@ -31,8 +31,8 @@ if [[ -e "$archive" ]]; then
 fi
 work="$(mktemp -d "$root/dist/.package-release.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
-# Preserve the signature and bundle resource metadata, with PRMonitor.app at the ZIP root.
-ditto -c -k --sequesterRsrc --keepParent "$app" "$work/PRMonitor-$version-arm64.zip"
+# Preserve signed bundle files, without local extended attributes or resource forks.
+ditto -c -k --norsrc --noextattr --noqtn --keepParent "$app" "$work/PRMonitor-$version-arm64.zip"
 mv "$work/PRMonitor-$version-arm64.zip" "$archive"
 shasum -a 256 "$archive"
 echo "Gatekeeper remains enabled. Ad-hoc signing is not Developer ID signing or notarization." >&2

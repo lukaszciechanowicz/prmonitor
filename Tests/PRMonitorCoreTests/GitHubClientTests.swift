@@ -17,7 +17,7 @@ import Testing
                     #expect(request.search.contains("author:octocat"))
                     #expect(request.search.contains("is:open"))
                     #expect(request.variables["after"] is NSNull)
-                    return self.search([self.pr(1, checks: successful, nextCheck: "checks-2")], count: 2, next: "search-2")
+                    return self.search([self.pr(1, checks: successful, nextCheck: "checks-2")], count: 3, next: "search-2")
                 },
                 { request in
                     #expect(request.query.contains("BeaconCheckContexts"))
@@ -29,22 +29,65 @@ import Testing
                 },
                 { request in
                     #expect(request.variables["after"] as? String == "search-2")
-                    var draft = self.pr(2, checks: [self.checkRun("building", status: "IN_PROGRESS")])
-                    draft["isDraft"] = true
-                    return self.search([draft], count: 2)
+                    return self.search([self.pr(2, decision: nil, checks: [self.checkRun("draft-failed", conclusion: "FAILURE")],
+                                                draft: true, nextCheck: "draft-checks-2")], count: 3, next: "search-3")
+                },
+                { request in
+                    #expect(request.variables["after"] as? String == "search-3")
+                    return self.search([self.pr(3)], count: 3)
                 }
             ])
             let snapshot = try await client.fetch(repositories: [], includeRecentlyClosed: false)
             #expect(snapshot.login == "octocat")
-            #expect(snapshot.open.map(\.number) == [1, 2])
+            #expect(snapshot.open.map(\.number) == [1, 3])
+            #expect(snapshot.ignoredDraftIDs == ["acme/repo#2"])
             #expect(snapshot.open[0].checks.count == 101)
             #expect(snapshot.open[0].checks.last?.signal == .failure)
             #expect(snapshot.open[0].signal == .failure)
-            #expect(snapshot.open[1].checks.first?.signal == .running)
-            #expect(snapshot.open[1].isDraft)
-            #expect(snapshot.open[1].headSHA == "sha-2")
-            #expect(snapshot.open[1].branch == "feature-2")
-            #expect(snapshot.open[1].signal == .waiting)
+            #expect(snapshot.open[1].headSHA == "sha-3")
+            #expect(snapshot.open[1].branch == "feature-3")
+            #expect(snapshot.open[1].signal == .success)
+         }
+
+    @Test func testDraftFailureDoesNotInfluenceSummaryOrFetchDetails() async throws { defer { finishFixtures() }
+            let (client, _) = makeClient([
+                viewer,
+                { _ in self.search([
+                    self.pr(1, decision: nil, checks: [self.checkRun("draft-failed", conclusion: "FAILURE")],
+                            draft: true, nextCheck: "draft-checks-2"),
+                    self.pr(2)
+                ]) }
+            ])
+            let snapshot = try await client.fetch(repositories: [], includeRecentlyClosed: false)
+            #expect(snapshot.open.map(\.number) == [2])
+            #expect(snapshot.ignoredDraftIDs == ["acme/repo#1"])
+            #expect(MonitorSummary.signal(prs: snapshot.open, runs: [], hasError: false) == .success)
+         }
+
+    @Test func testOnlyDraftsPaginatesSearchWithoutChecksOrReviewRequests() async throws { defer { finishFixtures() }
+            let (client, _) = makeClient([
+                viewer,
+                { request in
+                    #expect(request.search.contains("is:open"))
+                    return self.search([self.pr(1, decision: nil, draft: true, nextCheck: "draft-checks-1")],
+                                       count: 2, next: "draft-search-2")
+                },
+                { request in
+                    #expect(request.variables["after"] as? String == "draft-search-2")
+                    return self.search([self.pr(2, decision: nil, draft: true, nextCheck: "draft-checks-2")], count: 2)
+                },
+                { request in
+                    #expect(request.search.contains("is:closed"))
+                    var draft = self.pr(3, decision: nil, draft: true, nextCheck: "draft-checks-3")
+                    draft["state"] = "CLOSED"
+                    return self.search([draft])
+                }
+            ])
+            let snapshot = try await client.fetch(repositories: [], includeRecentlyClosed: true)
+            #expect(snapshot.open.isEmpty)
+            #expect(snapshot.recentlyClosed.isEmpty)
+            #expect(snapshot.ignoredDraftIDs == ["acme/repo#1", "acme/repo#2", "acme/repo#3"])
+            #expect(MonitorSummary.signal(prs: snapshot.open, runs: [], hasError: false) == .idle)
          }
 
     @Test func testMapsRunningWaitingFailureAndTerminalCheckStates() async throws { defer { finishFixtures() }
@@ -135,11 +178,15 @@ import Testing
                     #expect(timestamp.flatMap { ISO8601DateFormatter().date(from: $0) } != nil)
                     var merged = self.pr(7)
                     merged["state"] = "MERGED"
-                    return self.search([merged])
+                    var draft = self.pr(8, decision: nil, draft: true, nextCheck: "draft-checks-2")
+                    draft["state"] = "CLOSED"
+                    return self.search([merged, draft])
                 }
             ])
             let snapshot = try await client.fetch(repositories: ["acme/repo"], includeRecentlyClosed: true)
             #expect(snapshot.open.isEmpty)
+            #expect(snapshot.recentlyClosed.map(\.number) == [7])
+            #expect(snapshot.ignoredDraftIDs == ["acme/repo#8"])
             #expect(snapshot.recentlyClosed[0].state == "MERGED")
             #expect(snapshot.recentlyClosed[0].headSHA == "sha-7")
             #expect(snapshot.recentlyClosed[0].branch == "feature-7")
@@ -270,11 +317,12 @@ import Testing
         return ["data": ["search": connection]]
     }
 
-    private func pr(_ number: Int, decision: String? = "APPROVED", checks: [[String: Any]] = [], nextCheck: String? = nil) -> [String: Any] {
+    private func pr(_ number: Int, decision: String? = "APPROVED", checks: [[String: Any]] = [], draft: Bool = false,
+                    nextCheck: String? = nil) -> [String: Any] {
         ["id": "pr-\(number)", "number": number, "title": "Pull request \(number)",
          "url": "https://github.com/acme/repo/pull/\(number)", "repository": ["nameWithOwner": "acme/repo"],
          "headRefOid": "sha-\(number)", "headRefName": "feature-\(number)", "state": "OPEN",
-         "reviewDecision": decision as Any? ?? NSNull(), "isDraft": false,
+         "reviewDecision": decision as Any? ?? NSNull(), "isDraft": draft,
          "commits": ["nodes": [["commit": ["id": "commit-\(number)", "oid": "sha-\(number)",
                                            "statusCheckRollup": ["contexts": page(checks, next: nextCheck)]]]]]]
     }

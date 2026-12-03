@@ -3,10 +3,10 @@ import Testing
 @testable import PRMonitorCore
 
 @Suite final class MonitorSummaryTests {
-    private func pr(_ number: Int = 1, review: String = "APPROVED", draft: Bool = false,
+    private func pr(_ number: Int = 1, review: String = "APPROVED",
                     checks: [Check] = []) -> PullRequest {
         PullRequest(repository: "owner/repo", number: number, title: "Change", url: URL(string: "https://github.com/owner/repo/pull/\(number)")!,
-                    headSHA: "abc", branch: "feature", reviewDecision: review, isDraft: draft, checks: checks)
+                    headSHA: "abc", branch: "feature", reviewDecision: review, checks: checks)
     }
     private func run(_ signal: Signal) -> StackRun {
         StackRun(stackID: "infra", stackName: "Infra", runID: "run", state: "UNCONFIRMED", signal: signal,
@@ -15,7 +15,7 @@ import Testing
     @Test func testNoPRsIsWhiteAndAllApprovedAreGreen() { #expect(MonitorSummary.signal(prs: [], runs: [], hasError: false) == .idle)
     #expect(MonitorSummary.signal(prs: [pr(), pr(2)], runs: [], hasError: false) == .success)
          }
-    @Test func testAnyWaitingReviewDraftOrChangesRequestedIsYellow() { for item in [pr(review: "REVIEW_REQUIRED"), pr(review: ""), pr(review: "CHANGES_REQUESTED"), pr(draft: true)] {
+    @Test func testAnyWaitingReviewOrChangesRequestedIsYellow() { for item in [pr(review: "REVIEW_REQUIRED"), pr(review: ""), pr(review: "CHANGES_REQUESTED")] {
         #expect(MonitorSummary.signal(prs: [pr(2), item], runs: [], hasError: false) == .waiting)
     }
          }

@@ -8,15 +8,21 @@ if [[ "$configuration" != release && "$configuration" != debug ]]; then
 fi
 swift build -c "$configuration"
 bin="$(swift build -c "$configuration" --show-bin-path)"
-app="$PWD/dist/PRMonitor.app"
+mkdir -p "$PWD/dist"
+staging="$(mktemp -d "$PWD/dist/.app-build.XXXXXX")"
+trap 'rm -rf "$staging"' EXIT
+destination="$PWD/dist/PRMonitor.app"
+app="$staging/PRMonitor.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$bin/PRMonitor" "$app/Contents/MacOS/PRMonitor"
+if [[ "$configuration" == release ]]; then strip -S "$app/Contents/MacOS/PRMonitor"; fi
 cp Info.plist "$app/Contents/Info.plist"
-# Keep SwiftPM resources inside the application bundle.
-for bundle in "$bin"/*.bundle; do
-  [[ -d "$bundle" ]] || continue
-  ditto "$bundle" "$app/Contents/Resources/$(basename "$bundle")"
-done
+cp assets/app-icon/PRMonitor.icns "$app/Contents/Resources/PRMonitor.icns"
+# Copy only the assets required at runtime, never an old bundle or local settings.
+cp Sources/PRMonitor/Resources/github-mark.svg "$app/Contents/Resources/github-mark.svg"
+cp Sources/PRMonitor/Resources/Octicons-LICENSE.txt "$app/Contents/Resources/Octicons-LICENSE.txt"
 # For local use; use SIGNING_IDENTITY for a stable Developer ID signature.
 codesign --force --sign "${SIGNING_IDENTITY:--}" "$app"
-echo "$app"
+if [[ -e "$destination" ]]; then mv "$destination" "$staging/previous.app"; fi
+mv "$app" "$destination"
+echo "$destination"

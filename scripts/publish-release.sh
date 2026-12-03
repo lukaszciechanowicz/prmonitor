@@ -40,8 +40,9 @@ fi
 release_id="$(gh api --paginate "repos/$repo/releases" --jq ".[] | select(.tag_name == \"$tag\") | .id")"
 if [[ -z "$release_id" ]]; then
   # Draft first: a failed upload does not expose an empty published release.
-  gh release create "$tag" --repo "$repo" --target "$commit" --title "PRMonitor $version" --generate-notes --draft
-  release_id="$(gh api --paginate "repos/$repo/releases" --jq ".[] | select(.tag_name == \"$tag\") | .id")"
+  release_id="$(gh api --method POST "repos/$repo/releases" \
+    -f tag_name="$tag" -f target_commitish="$commit" -f name="PRMonitor $version" \
+    -F generate_release_notes=true -F draft=true --jq .id)"
 fi
 asset_metadata() {
   gh api "repos/$repo/releases/$release_id/assets" \

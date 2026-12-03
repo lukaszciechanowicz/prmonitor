@@ -42,7 +42,10 @@ struct StatusGlyph: View {
 
 struct MonitorView: View {
     @ObservedObject var store: MonitorStore
+    var maximumHeight: CGFloat = 820
+    @AppStorage("monitorListFilter") private var filter = MonitorListFilter.all
     var body: some View {
+        let list = MonitorList(prs: store.prs, runs: store.runs, filter: filter)
         VStack(spacing: 0) {
             HStack {
                 VStack(alignment: .leading, spacing: 3) {
@@ -53,7 +56,7 @@ struct MonitorView: View {
                 Spacer()
                 if store.isRefreshing { ProgressView().controlSize(.small) }
                 Button { store.refreshNow() } label: { Image(systemName: "arrow.clockwise") }
-                    .disabled(store.paused || store.isRefreshing).help("Refresh now")
+                    .disabled(!store.canRefresh).help("Refresh now")
                 Button { store.openSettings?() } label: { Image(systemName: "gearshape") }.help("Settings")
             }.padding(16)
             Divider()
@@ -62,6 +65,22 @@ struct MonitorView: View {
                 Text(store.statusText).font(.caption).foregroundStyle(.secondary)
                 Spacer(minLength: 0)
             }.padding(.horizontal, 16).padding(.vertical, 10)
+            if let retry = store.retryNotBefore, retry > Date() {
+                HStack {
+                    Label("Next GitHub check", systemImage: "clock")
+                    Text(retry, style: .time)
+                    Spacer()
+                }.font(.caption).foregroundStyle(.secondary).padding(.horizontal, 16).padding(.bottom, 10)
+            }
+            Picker("Show", selection: $filter) {
+                ForEach(MonitorListFilter.allCases) { choice in
+                    Text(choice.title).tag(choice)
+                }
+            }.pickerStyle(.segmented).labelsHidden()
+                .accessibilityLabel("Pull request filter")
+                .accessibilityIdentifier("monitor-list-filter")
+                .help("Filters the list only; the menu bar icon still covers all monitored items.")
+                .padding(.horizontal, 16).padding(.bottom, 10)
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
                     if store.needsSetup {
@@ -77,22 +96,29 @@ struct MonitorView: View {
                         Label(error, systemImage: "exclamationmark.triangle")
                             .font(.caption).foregroundStyle(.orange).textSelection(.enabled)
                     }
-                    ForEach(store.prs) { pr in
-                        PRCard(pr: pr, runs: store.runs.filter { $0.pullRequestID == pr.id })
+                    ForEach(list.prs) { row in
+                        PRCard(row: row)
                     }
-                    let otherRuns = store.runs.filter { run in !store.prs.contains { $0.id == run.pullRequestID } }
-                    if !otherRuns.isEmpty {
+                    if !list.otherRuns.isEmpty {
                         Text("SPACELIFT · FOLLOW-THROUGH").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                         Text("Linked stacks still needing attention, including after merge.")
                             .font(.caption).foregroundStyle(.secondary)
-                        ForEach(otherRuns) { run in RunRow(run: run) }
+                        ForEach(list.otherRuns) { run in RunRow(run: run) }
                     }
-                    if !store.needsSetup && store.prs.isEmpty && store.runs.isEmpty && store.errors.isEmpty && !store.isRefreshing {
-                        ContentUnavailableView("All clear", systemImage: "checkmark.seal",
-                            description: Text("No open pull requests or linked Spacelift runs need your attention."))
+                    if !store.needsSetup && list.isEmpty && store.errors.isEmpty && !store.isRefreshing {
+                        if store.prs.isEmpty && store.runs.isEmpty {
+                            ContentUnavailableView("All clear", systemImage: "checkmark.seal",
+                                description: Text("No open pull requests or linked Spacelift runs need your attention."))
+                        } else if filter == .healthy {
+                            ContentUnavailableView("No healthy items yet", systemImage: "line.3.horizontal.decrease.circle",
+                                description: Text("Items still waiting for review, checks or Spacelift appear under Needs attention."))
+                        } else {
+                            ContentUnavailableView("Nothing needs attention", systemImage: "checkmark.seal",
+                                description: Text("All monitored items are healthy."))
+                        }
                     }
                 }.padding(16).padding(.top, -6)
-            }.frame(maxHeight: 470)
+            }.frame(maxHeight: .infinity)
             Divider()
             HStack {
                 Button(store.paused ? "Resume checks" : "Pause checks") { store.togglePause() }
@@ -102,29 +128,29 @@ struct MonitorView: View {
                 }
                 Button("Quit") { NSApplication.shared.terminate(nil) }
             }.font(.caption).padding(12)
-        }.frame(width: 460)
+        }.frame(width: 460, height: maximumHeight)
     }
 }
 
 struct PRCard: View {
-    let pr: PullRequest
-    let runs: [StackRun]
+    let row: MonitorList.Row
     @ViewState private var expanded = true
     var body: some View {
+        let signal = row.signal
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top) {
-                StatusGlyph(signal: pr.signal)
+                StatusGlyph(signal: signal)
                 VStack(alignment: .leading, spacing: 4) {
-                    Link(destination: pr.url) { Text(pr.title).font(.system(.body, weight: .semibold)).multilineTextAlignment(.leading) }
-                    Text("\(pr.repository) #\(pr.number)").font(.caption).foregroundStyle(.secondary)
-                    Text(pr.reviewLabel).font(.caption).foregroundStyle(pr.signal.color)
+                    Link(destination: row.pr.url) { Text(row.pr.title).font(.system(.body, weight: .semibold)).multilineTextAlignment(.leading) }
+                    Text("\(row.pr.repository) #\(row.pr.number)").font(.caption).foregroundStyle(.secondary)
+                    Text(row.pr.reviewLabel).font(.caption).foregroundStyle(signal.color)
                 }
                 Spacer(minLength: 0)
             }
             DisclosureGroup(isExpanded: $expanded) {
                 VStack(alignment: .leading, spacing: 7) {
-                    if pr.checks.isEmpty { Text("No checks reported").font(.caption).foregroundStyle(.secondary) }
-                    ForEach(pr.checks) { check in
+                    if row.pr.checks.isEmpty { Text("No checks reported").font(.caption).foregroundStyle(.secondary) }
+                    ForEach(row.pr.checks) { check in
                         HStack(alignment: .top, spacing: 8) {
                             StatusGlyph(signal: check.signal)
                             VStack(alignment: .leading, spacing: 2) {
@@ -135,9 +161,9 @@ struct PRCard: View {
                             Spacer(minLength: 0)
                         }
                     }
-                    ForEach(runs) { run in RunRow(run: run) }
+                    ForEach(row.runs) { run in RunRow(run: run) }
                 }.padding(.top, 6)
-            } label: { Text("Checks (\(pr.checks.count))").font(.caption).foregroundStyle(.secondary) }
+            } label: { Text("Checks (\(row.pr.checks.count))").font(.caption).foregroundStyle(.secondary) }
         }.padding(12).background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 10))
     }
 }

@@ -109,6 +109,9 @@ public struct GitHubClient {
         let reviewDecision: String
         if let decision = node.reviewDecision {
             reviewDecision = decision
+        } else if node.state != "OPEN" {
+            // Closed PRs are fetched only to correlate post-merge Spacelift runs.
+            reviewDecision = ""
         } else {
             reviewDecision = try await reviewFallback(id: node.id, headSHA: node.headRefOid)
         }
@@ -167,13 +170,13 @@ public struct GitHubClient {
     """
     private static let searchQuery = """
     query BeaconPullRequests($query: String!, $after: String) {
-      search(query: $query, type: ISSUE, first: 50, after: $after) {
+      search(query: $query, type: ISSUE, first: 20, after: $after) {
         issueCount pageInfo { hasNextPage endCursor }
         nodes { ... on PullRequest {
           id number title url headRefOid headRefName state reviewDecision isDraft
           repository { nameWithOwner }
           commits(last: 1) { nodes { commit {
-            id oid statusCheckRollup { contexts(first: 100) {
+            id oid statusCheckRollup { contexts(first: 20) {
               pageInfo { hasNextPage endCursor }
               nodes { \(contextFields) }
             } }

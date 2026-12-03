@@ -12,11 +12,12 @@ final class MonitorStore: ObservableObject {
     @Published private(set) var login = ""
     @Published private(set) var lastUpdated: Date?
     @Published private(set) var isRefreshing = false
+    @Published private(set) var retryNotBefore: Date?
     @Published private(set) var paused = false
     @Published private(set) var needsSetup = false
     var openSettings: (() -> Void)?
     private var loop: Task<Void, Never>?
-    private var manual: Task<Void, Never>?
+    private var githubBackoff = GitHubBackoffPolicy()
     private var generation = UUID()
     private var previousFingerprint: String?
     private var click: NSSound?
@@ -38,23 +39,36 @@ final class MonitorStore: ObservableObject {
         if prs.isEmpty && runs.isEmpty { return "No open pull requests or stacks needing attention" }
         return "\(prs.count) open PRs · \(runs.count) Spacelift runs"
     }
+    var canRefresh: Bool {
+        githubBackoff.canAttempt(at: Date(), paused: paused, isRefreshing: isRefreshing)
+    }
     func start() { restart() }
     func restart() {
-        loop?.cancel(); manual?.cancel()
+        loop?.cancel()
         generation = UUID(); isRefreshing = false
         guard !paused else { return }
         loop = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
+                if let deadline = self.retryNotBefore {
+                    let delay = deadline.timeIntervalSinceNow
+                    if delay > 0 {
+                        do { try await Task.sleep(for: .seconds(delay)) }
+                        catch { return }
+                    }
+                }
+                guard !Task.isCancelled else { return }
                 await self.refresh()
-                do { try await Task.sleep(for: .seconds(self.configuration.interval)) }
+                let delay = self.retryNotBefore.map { max(0, $0.timeIntervalSinceNow) }
+                    ?? self.configuration.interval
+                do { try await Task.sleep(for: .seconds(max(1, delay))) }
                 catch { return }
             }
         }
     }
     func refreshNow() {
-        guard !paused, !isRefreshing else { return }
-        manual = Task { await refresh() }
+        guard canRefresh else { return }
+        restart()
     }
     func togglePause() {
         paused.toggle()
@@ -105,7 +119,9 @@ final class MonitorStore: ObservableObject {
         restart()
     }
     private func refresh() async {
-        guard !isRefreshing, !paused else { return }
+        guard !Task.isCancelled,
+              githubBackoff.beginAttempt(at: Date(), paused: paused, isRefreshing: isRefreshing) else { return }
+        retryNotBefore = nil
         isRefreshing = true
         let current = generation
         defer { if current == generation { isRefreshing = false } }
@@ -124,6 +140,8 @@ final class MonitorStore: ObservableObject {
                 repositories: configuration.repositoryList, includeRecentlyClosed: configuration.spaceliftEnabled)
             try Task.checkCancellation()
             guard current == generation else { return }
+            githubBackoff.recordSuccess()
+            retryNotBefore = nil
             prs = snapshot.open; login = snapshot.login
             runs.removeAll { run in
                 guard let id = run.pullRequestID else { return false }
@@ -156,11 +174,19 @@ final class MonitorStore: ObservableObject {
                                  forKey: "stackPRs:" + scope)
                     runs = allRuns.filter { $0.signal != .success && $0.signal != .idle }
                 } catch is CancellationError { return }
-                catch { nextErrors.append("Spacelift: \(error.localizedDescription)") }
+                catch {
+                    guard current == generation, !Task.isCancelled else { return }
+                    nextErrors.append("Spacelift: \(error.localizedDescription)")
+                }
             } else { runs = [] }
             lastUpdated = Date()
         } catch is CancellationError { return }
-        catch { nextErrors.append("GitHub: \(error.localizedDescription)") }
+        catch {
+            guard current == generation, !Task.isCancelled else { return }
+            githubBackoff.recordFailure(error, at: Date(), interval: configuration.interval)
+            retryNotBefore = githubBackoff.retryNotBefore
+            nextErrors.append("GitHub: \(error.localizedDescription)")
+        }
         guard current == generation, !Task.isCancelled else { return }
         errors = nextErrors
         let fingerprint = MonitorSummary.fingerprint(prs: prs, runs: runs) + ":error=\(!errors.isEmpty)"

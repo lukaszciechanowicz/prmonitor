@@ -13,4 +13,4 @@ if [[ -d "$frameworks/Testing.framework" && -f "$plugin" ]]; then
   args+=(-Xlinker -rpath -Xlinker "$frameworks")
 fi
 swift test --disable-xctest "${args[@]}" \
-  --filter 'GitHubClientTests|SpaceliftClientTests|MonitorSummaryTests|StackAssociationsTests|GitHubBrowserLoginTests|SpaceliftBrowserLoginTests|ConfigurationTests' "$@"
+  --filter 'GitHub.*Tests|Spacelift.*Tests|Monitor.*Tests|StackAssociationsTests|ConfigurationTests' "$@"

@@ -10,19 +10,26 @@ import Testing
         pending.forEach { $0() }
     }
     @Test func testPaginatesSearchAndMoreThanOneHundredCheckContexts() async throws { defer { finishFixtures() }
-            let successful = (0..<100).map { checkRun("check-\($0)", conclusion: "SUCCESS") }
+            let successful = (0..<120).map { checkRun("check-\($0)", conclusion: "SUCCESS") }
             let (client, _) = makeClient([
                 viewer,
                 { request in
                     #expect(request.search.contains("author:octocat"))
                     #expect(request.search.contains("is:open"))
                     #expect(request.variables["after"] is NSNull)
-                    return self.search([self.pr(1, checks: successful, nextCheck: "checks-2")], count: 3, next: "search-2")
+                    return self.search([self.pr(1, checks: Array(successful.prefix(20)), nextCheck: "checks-2")],
+                                       count: 3, next: "search-2")
                 },
                 { request in
                     #expect(request.query.contains("BeaconCheckContexts"))
                     #expect(request.variables["id"] as? String == "commit-1")
                     #expect(request.variables["after"] as? String == "checks-2")
+                    return ["data": ["node": ["id": "commit-1", "oid": "sha-1", "statusCheckRollup": [
+                        "contexts": self.page(Array(successful.dropFirst(20)), next: "checks-3")
+                    ]]]]
+                },
+                { request in
+                    #expect(request.variables["after"] as? String == "checks-3")
                     return ["data": ["node": ["id": "commit-1", "oid": "sha-1", "statusCheckRollup": [
                         "contexts": self.page([self.status("legacy-error", state: "ERROR")])
                     ]]]]
@@ -41,7 +48,7 @@ import Testing
             #expect(snapshot.login == "octocat")
             #expect(snapshot.open.map(\.number) == [1, 3])
             #expect(snapshot.ignoredDraftIDs == ["acme/repo#2"])
-            #expect(snapshot.open[0].checks.count == 101)
+            #expect(snapshot.open[0].checks.count == 121)
             #expect(snapshot.open[0].checks.last?.signal == .failure)
             #expect(snapshot.open[0].signal == .failure)
             #expect(snapshot.open[1].headSHA == "sha-3")
@@ -109,7 +116,16 @@ import Testing
                 + statuses.map { checkRun($0.0, status: $0.0) }
                 + [checkRun("missing-conclusion")]
                 + legacy.map { status("legacy-\($0.0)", state: $0.0) }
-            let (client, _) = makeClient([viewer, { _ in self.search([self.pr(1, checks: contexts)]) }])
+            let (client, _) = makeClient([
+                viewer,
+                { _ in self.search([self.pr(1, checks: Array(contexts.prefix(20)), nextCheck: "remaining-contexts")]) },
+                { request in
+                    #expect(request.variables["after"] as? String == "remaining-contexts")
+                    return ["data": ["node": ["id": "commit-1", "oid": "sha-1", "statusCheckRollup": [
+                        "contexts": self.page(Array(contexts.dropFirst(20)))
+                    ]]]]
+                }
+            ])
             let snapshot = try await client.fetch(repositories: [], includeRecentlyClosed: false)
             #expect(snapshot.open[0].checks.map(\.signal) == conclusions.map(\.1) + statuses.map(\.1) + [.unknown] + legacy.map(\.1))
             #expect(snapshot.open[0].checks[3].detail == "FAILURE")
@@ -176,7 +192,7 @@ import Testing
                     let qualifier = request.search.split(separator: " ").first { $0.hasPrefix("closed:>=") }
                     let timestamp = qualifier.map { String($0.dropFirst("closed:>=".count)) }
                     #expect(timestamp.flatMap { ISO8601DateFormatter().date(from: $0) } != nil)
-                    var merged = self.pr(7)
+                    var merged = self.pr(7, decision: nil)
                     merged["state"] = "MERGED"
                     var draft = self.pr(8, decision: nil, draft: true, nextCheck: "draft-checks-2")
                     draft["state"] = "CLOSED"
@@ -188,6 +204,7 @@ import Testing
             #expect(snapshot.recentlyClosed.map(\.number) == [7])
             #expect(snapshot.ignoredDraftIDs == ["acme/repo#8"])
             #expect(snapshot.recentlyClosed[0].state == "MERGED")
+            #expect(snapshot.recentlyClosed[0].reviewDecision.isEmpty)
             #expect(snapshot.recentlyClosed[0].headSHA == "sha-7")
             #expect(snapshot.recentlyClosed[0].branch == "feature-7")
             #expect(snapshot.recentlyClosed[0].repository == "acme/repo")
@@ -266,6 +283,11 @@ import Testing
             } catch {
                 #expect(error.localizedDescription.contains("403"))
                 #expect(!(error.localizedDescription.contains("fixture-token")))
+                guard case let APIError.github(failure) = error else {
+                    Issue.record("Expected a typed GitHub permission failure"); return
+                }
+                #expect(failure.kind == .permissionDenied)
+                #expect(!error.localizedDescription.lowercased().contains("rate limit"))
             }
          }
 
@@ -286,13 +308,84 @@ import Testing
             } catch { #expect(error.localizedDescription.contains("pagination")) }
          }
 
+    @Test(arguments: [502, 503, 504])
+    func transientServerFailuresAreNotRateLimits(status: Int) async throws { defer { finishFixtures() }
+        let failure = try await fetchFailure(status: status, body: ["message": "fixture-token server detail"])
+        #expect(failure.statusCode == status)
+        #expect(failure.kind == .transient)
+        #expect(!failure.localizedDescription.contains("fixture-token"))
+        #expect(!failure.localizedDescription.contains("server detail"))
+        #expect(!failure.localizedDescription.contains("rate limit"))
+    }
+
+    @Test func http429PreservesRetryAfterAndPrimaryReset() async throws { defer { finishFixtures() }
+        let before = Date()
+        let failure = try await fetchFailure(status: 429, headers: [
+            "Retry-After": "120", "X-RateLimit-Reset": "1800000000", "X-RateLimit-Remaining": "0"
+        ])
+        #expect(failure.kind == .rateLimited)
+        #expect(failure.statusCode == 429)
+        let retry = try #require(failure.retryAfter)
+        #expect(retry >= before.addingTimeInterval(120))
+        #expect(retry <= Date().addingTimeInterval(120))
+        #expect(failure.rateLimitReset == Date(timeIntervalSince1970: 1800000000))
+        #expect(failure.rateLimitRemaining == 0)
+    }
+
+    @Test func http200StructuredPrimaryRateLimitDiscardsPartialData() async throws { defer { finishFixtures() }
+        let failure = try await fetchFailure(status: 200, headers: [
+            "X-RateLimit-Reset": "1800000000", "X-RateLimit-Remaining": "0"
+        ], body: ["data": ["viewer": ["login": "partial"]], "errors": [
+            ["type": "RATE_LIMITED", "message": "fixture-token"]
+        ]])
+        #expect(failure.statusCode == 200)
+        #expect(failure.kind == .rateLimited)
+        #expect(failure.rateLimitReset == Date(timeIntervalSince1970: 1800000000))
+        #expect(!failure.localizedDescription.contains("fixture-token"))
+    }
+
+    @Test func http200RateLimitedTypeDoesNotRequireHeadersOrRecognizableMessage() async throws { defer { finishFixtures() }
+        let failure = try await fetchFailure(status: 200, body: [
+            "errors": [["type": "RATE_LIMITED", "message": "fixture-token"]]
+        ])
+        #expect(failure.kind == .rateLimited)
+    }
+
+    @Test func http200SecondaryRateLimitUsesMessageAndHTTPDate() async throws { defer { finishFixtures() }
+        let failure = try await fetchFailure(status: 200, headers: [
+            "Retry-After": "Wed, 21 Oct 2015 07:28:00 GMT", "X-RateLimit-Remaining": "4953"
+        ], body: ["errors": [["message": "You have exceeded a secondary rate limit. fixture-token"]]])
+        #expect(failure.kind == .rateLimited)
+        #expect(failure.retryAfter == Date(timeIntervalSince1970: 1445412480))
+        #expect(failure.rateLimitRemaining == 4953)
+        #expect(!failure.localizedDescription.contains("fixture-token"))
+    }
+
+    @Test func forbiddenWithExhaustedQuotaIsAnActualRateLimit() async throws { defer { finishFixtures() }
+        let failure = try await fetchFailure(status: 403, headers: ["X-RateLimit-Remaining": "0"])
+        #expect(failure.kind == .rateLimited)
+    }
+
+    private func fetchFailure(status: Int, headers: [String: String] = [:],
+                              body: [String: Any] = ["message": "Forbidden"]) async throws -> GitHubAPIError {
+        let (client, _) = makeClient([{ _ in body }], status: status, headers: headers)
+        do {
+            _ = try await client.fetch(repositories: [], includeRecentlyClosed: false)
+        } catch let APIError.github(failure) {
+            return failure
+        }
+        Issue.record("Expected a typed GitHub API failure")
+        throw URLError(.badServerResponse)
+    }
+
     private var viewer: GitHubFixture.Reply { { request in
         #expect(request.query.contains("BeaconViewer"))
         return ["data": ["viewer": ["login": "octocat"]]]
     } }
 
-    private func makeClient(_ replies: [GitHubFixture.Reply], status: Int = 200) -> (GitHubClient, GitHubFixture) {
-        let fixture = GitHubFixture(replies: replies, status: status)
+    private func makeClient(_ replies: [GitHubFixture.Reply], status: Int = 200,
+                            headers: [String: String] = [:]) -> (GitHubClient, GitHubFixture) {
+        let fixture = GitHubFixture(replies: replies, status: status, headers: headers)
         let key = UUID().uuidString
         GitHubURLProtocol.register(fixture, key: key)
         let configuration = URLSessionConfiguration.ephemeral
@@ -358,8 +451,11 @@ private final class GitHubFixture {
     private let lock = NSLock()
     private var replies: [Reply]
     let status: Int
+    let headers: [String: String]
 
-    init(replies: [Reply], status: Int) { self.replies = replies; self.status = status }
+    init(replies: [Reply], status: Int, headers: [String: String]) {
+        self.replies = replies; self.status = status; self.headers = headers
+    }
 
     func respond(to request: URLRequest) throws -> Data {
         #expect(request.url?.absoluteString == "https://api.github.com/graphql")
@@ -412,8 +508,9 @@ private final class GitHubURLProtocol: URLProtocol {
         }
         do {
             let data = try fixture.respond(to: request)
+            let headers = fixture.headers.merging(["Content-Type": "application/json"]) { first, _ in first }
             let response = HTTPURLResponse(url: request.url!, statusCode: fixture.status,
-                                           httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+                                           httpVersion: "HTTP/1.1", headerFields: headers)!
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: data)
             client?.urlProtocolDidFinishLoading(self)

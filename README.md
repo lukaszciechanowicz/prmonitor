@@ -4,7 +4,7 @@ My GitHub PRs and Spacelift stacks status monitor—keeping an eye on things fro
 
 ![Idle](assets/status/github-idle.svg) idle · ![Waiting](assets/status/github-waiting.svg) waiting · ![Approved](assets/status/github-approved.svg) approved · ![Failed](assets/status/github-failed.svg) failed.
 
-The colored icon gently blinks. Blinking and quiet clicks are optional; right-click to pause.
+The colored icon gently blinks. Blinking and quiet clicks are optional; right-click to pause. Filter the list with **All**, **Needs attention**, or **Healthy**.
 
 Built to support a larger project that generates hundreds of PRs. As [Maciek](https://maciek.lewkowi.cz/) put it: **“You have to turn sadness into anger, and anger into pull requests.”**
 

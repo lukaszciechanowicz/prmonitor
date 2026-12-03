@@ -21,6 +21,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var item: NSStatusItem!
     private let popover = NSPopover()
     private var settingsWindow: NSWindow?
+    private var monitorController: NSHostingController<MonitorView>!
     private var subscription: AnyCancellable?
     private var visualState = ""
     private lazy var mark: NSImage = {
@@ -41,7 +42,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             button.setAccessibilityLabel("PRMonitor")
         }
         popover.behavior = .transient
-        popover.contentViewController = NSHostingController(rootView: MonitorView(store: store))
+        monitorController = NSHostingController(rootView: MonitorView(store: store))
+        popover.contentViewController = monitorController
         store.openSettings = { [weak self] in self?.showSettings() }
         subscription = store.objectWillChange.sink { [weak self] in
             DispatchQueue.main.async { self?.updateStatus() }
@@ -109,7 +111,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let pause = NSMenuItem(title: store.paused ? "Resume checks" : "Pause checks", action: #selector(pauseChecks), keyEquivalent: "")
             pause.target = self; menu.addItem(pause)
             let refresh = NSMenuItem(title: "Refresh now", action: #selector(refreshChecks), keyEquivalent: "r")
-            refresh.target = self; refresh.isEnabled = !store.paused && !store.isRefreshing; menu.addItem(refresh)
+            refresh.target = self; refresh.isEnabled = store.canRefresh; menu.addItem(refresh)
             menu.addItem(.separator())
             let settings = NSMenuItem(title: "Settings…", action: #selector(showSettings), keyEquivalent: ",")
             settings.target = self; menu.addItem(settings)
@@ -122,6 +124,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     private func showPopover() {
         guard let button = item.button else { return }
+        let screen = button.window?.screen ?? NSScreen.main
+        let height = min(960, (screen?.visibleFrame.height ?? 900) - 24)
+        monitorController.rootView = MonitorView(store: store, maximumHeight: height)
+        popover.contentSize = NSSize(width: 460, height: height)
         NSApp.activate(ignoringOtherApps: true)
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         popover.contentViewController?.view.window?.makeKey()

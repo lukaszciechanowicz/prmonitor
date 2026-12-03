@@ -94,7 +94,46 @@ public enum MonitorSummary {
 
 public enum APIError: LocalizedError {
     case message(String)
-    public var errorDescription: String? { if case let .message(text) = self { return text }; return nil }
+    case http(statusCode: Int, retryAfter: Date?, rateLimitReset: Date?)
+    case github(GitHubAPIError)
+
+    public var errorDescription: String? {
+        switch self {
+        case let .message(text): return text
+        case let .http(status, _, _):
+            let hint = status == 403 || status == 429 ? " Check access permissions or API rate limits." : ""
+            return "API returned HTTP \(status).\(hint)"
+        case let .github(error): return error.errorDescription
+        }
+    }
+}
+
+public struct GitHubAPIError: LocalizedError, Equatable, Sendable {
+    public enum Kind: Equatable, Sendable { case transient, rateLimited, permissionDenied, other }
+    public let statusCode: Int
+    public let kind: Kind
+    public let retryAfter: Date?
+    public let rateLimitReset: Date?
+    public let rateLimitRemaining: Int?
+
+    public init(statusCode: Int, kind: Kind, retryAfter: Date? = nil,
+                rateLimitReset: Date? = nil, rateLimitRemaining: Int? = nil) {
+        self.statusCode = statusCode
+        self.kind = kind
+        self.retryAfter = retryAfter
+        self.rateLimitReset = rateLimitReset
+        self.rateLimitRemaining = rateLimitRemaining
+    }
+
+    public var errorDescription: String? {
+        let status = "GitHub API returned HTTP \(statusCode)."
+        switch kind {
+        case .transient: return "\(status) GitHub is temporarily unavailable; a later check is scheduled."
+        case .rateLimited: return "\(status) GitHub API rate limit reached; a later check is scheduled."
+        case .permissionDenied: return "\(status) Resource not accessible. Check your GitHub token and repository permissions."
+        case .other: return "\(status) GitHub could not complete the request. Check account access and try again later."
+        }
+    }
 }
 
 public enum GraphQL {
@@ -109,17 +148,65 @@ public enum GraphQL {
         request.httpBody = try JSONSerialization.data(withJSONObject: ["query": query, "variables": variables])
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw APIError.message("Invalid API response.") }
+        let now = Date()
+        let retryAfter = parseRetryAfter(http.value(forHTTPHeaderField: "Retry-After"), now: now)
+        let reset = http.value(forHTTPHeaderField: "X-RateLimit-Reset")
+            .flatMap(TimeInterval.init).flatMap { $0.isFinite ? Date(timeIntervalSince1970: $0) : nil }
+        let isGitHub = endpoint.host?.lowercased() == "api.github.com"
+        // Inspect only structured fields for classification, never include the response body in GitHub errors.
+        let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        let errors = object?["errors"] as? [[String: Any]] ?? []
+        if isGitHub, !(200..<300).contains(http.statusCode) || !errors.isEmpty {
+            let remaining = http.value(forHTTPHeaderField: "X-RateLimit-Remaining").flatMap(Int.init)
+            let messages = (errors.compactMap { $0["message"] as? String } + [object?["message"] as? String].compactMap { $0 })
+                .map { $0.lowercased() }
+            let types = errors.compactMap { error in
+                (error["type"] as? String) ?? ((error["extensions"] as? [String: Any])?["code"] as? String)
+            }.map { $0.uppercased() }
+            let kind: GitHubAPIError.Kind
+            if [502, 503, 504].contains(http.statusCode) {
+                kind = .transient
+            } else if http.statusCode == 429 || remaining == 0
+                        || (http.statusCode == 403 && retryAfter != nil)
+                        || types.contains(where: { ["RATE_LIMITED", "RATE_LIMIT_EXCEEDED"].contains($0) })
+                        || messages.contains(where: {
+                            $0.contains("rate limit") || $0.contains("rate_limit") || $0.contains("abuse detection")
+                                || $0.contains("secondary limit") || $0.contains("submitted too quickly")
+                        }) {
+                kind = .rateLimited
+            } else if http.statusCode == 403 || types.contains("FORBIDDEN")
+                        || messages.contains(where: { $0.contains("resource not accessible") }) {
+                kind = .permissionDenied
+            } else {
+                kind = .other
+            }
+            throw APIError.github(GitHubAPIError(statusCode: http.statusCode, kind: kind, retryAfter: retryAfter,
+                                               rateLimitReset: reset, rateLimitRemaining: remaining))
+        }
         guard (200..<300).contains(http.statusCode) else {
-            let hint = http.statusCode == 403 || http.statusCode == 429 ? " Check access permissions or API rate limits." : ""
-            throw APIError.message("API returned HTTP \(http.statusCode).\(hint)")
+            throw APIError.http(statusCode: http.statusCode, retryAfter: retryAfter, rateLimitReset: reset)
         }
-        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw APIError.message("Invalid GraphQL response.")
-        }
-        if let errors = object["errors"] as? [[String: Any]], !errors.isEmpty {
+        guard let object else { throw APIError.message("Invalid GraphQL response.") }
+        if !errors.isEmpty {
             throw APIError.message(errors.compactMap { $0["message"] as? String }.joined(separator: "; "))
         }
         guard let result = object["data"] as? [String: Any] else { throw APIError.message("GraphQL response has no data.") }
         return result
+    }
+
+    static func parseRetryAfter(_ value: String?, now: Date) -> Date? {
+        guard let value else { return nil }
+        let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let seconds = TimeInterval(text), seconds.isFinite, seconds >= 0 {
+            return now.addingTimeInterval(seconds)
+        }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        for format in ["EEE, dd MMM yyyy HH:mm:ss zzz", "EEEE, dd-MMM-yy HH:mm:ss zzz", "EEE MMM d HH:mm:ss yyyy"] {
+            formatter.dateFormat = format
+            if let date = formatter.date(from: text) { return date }
+        }
+        return nil
     }
 }

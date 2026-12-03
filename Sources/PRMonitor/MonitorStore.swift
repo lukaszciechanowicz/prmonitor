@@ -42,6 +42,7 @@ final class MonitorStore: ObservableObject {
     var canRefresh: Bool {
         githubBackoff.canAttempt(at: Date(), paused: paused, isRefreshing: isRefreshing)
     }
+    func playClick() { click?.play() }
     func start() { restart() }
     func restart() {
         loop?.cancel()
@@ -190,7 +191,7 @@ final class MonitorStore: ObservableObject {
         guard current == generation, !Task.isCancelled else { return }
         errors = nextErrors
         let fingerprint = MonitorSummary.fingerprint(prs: prs, runs: runs) + ":error=\(!errors.isEmpty)"
-        if let previousFingerprint, previousFingerprint != fingerprint, configuration.sound { click?.play() }
+        if let previousFingerprint, previousFingerprint != fingerprint, configuration.sound { playClick() }
         previousFingerprint = fingerprint
     }
     // A short, tapered, low-amplitude click; no loud system alert sound.

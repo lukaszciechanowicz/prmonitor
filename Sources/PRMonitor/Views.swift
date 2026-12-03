@@ -134,37 +134,75 @@ struct MonitorView: View {
 
 struct PRCard: View {
     let row: MonitorList.Row
-    @ViewState private var expanded = true
+    @ViewState private var expanded = false
     var body: some View {
         let signal = row.signal
-        VStack(alignment: .leading, spacing: 8) {
+        DisclosureGroup(isExpanded: $expanded) {
+            VStack(alignment: .leading, spacing: 7) {
+                Text("\(row.pr.repository) #\(row.pr.number)").font(.caption).foregroundStyle(.secondary)
+                if row.pr.checks.isEmpty { Text("No checks reported").font(.caption).foregroundStyle(.secondary) }
+                ForEach(row.pr.checks) { check in
+                    HStack(alignment: .top, spacing: 8) {
+                        StatusGlyph(signal: check.signal)
+                        VStack(alignment: .leading, spacing: 2) {
+                            if let url = check.url { Link(check.name, destination: url) }
+                            else { Text(check.name) }
+                            if !check.detail.isEmpty { Text(check.detail).foregroundStyle(.secondary) }
+                        }.font(.caption)
+                        Spacer(minLength: 0)
+                    }
+                }
+                ForEach(row.runs) { run in RunRow(run: run) }
+                if !row.pr.approvals.isEmpty {
+                    HStack {
+                        Spacer(minLength: 0)
+                        ApprovalAvatars(approvals: row.pr.approvals, headSHA: row.pr.headSHA)
+                    }.padding(.top, 5)
+                }
+            }.padding(.top, 6)
+        } label: {
             HStack(alignment: .top) {
                 StatusGlyph(signal: signal)
                 VStack(alignment: .leading, spacing: 4) {
                     Link(destination: row.pr.url) { Text(row.pr.title).font(.system(.body, weight: .semibold)).multilineTextAlignment(.leading) }
-                    Text("\(row.pr.repository) #\(row.pr.number)").font(.caption).foregroundStyle(.secondary)
                     Text(row.pr.reviewLabel).font(.caption).foregroundStyle(signal.color)
                 }
                 Spacer(minLength: 0)
             }
-            DisclosureGroup(isExpanded: $expanded) {
-                VStack(alignment: .leading, spacing: 7) {
-                    if row.pr.checks.isEmpty { Text("No checks reported").font(.caption).foregroundStyle(.secondary) }
-                    ForEach(row.pr.checks) { check in
-                        HStack(alignment: .top, spacing: 8) {
-                            StatusGlyph(signal: check.signal)
-                            VStack(alignment: .leading, spacing: 2) {
-                                if let url = check.url { Link(check.name, destination: url) }
-                                else { Text(check.name) }
-                                if !check.detail.isEmpty { Text(check.detail).foregroundStyle(.secondary) }
-                            }.font(.caption)
-                            Spacer(minLength: 0)
+        }
+        .accessibilityIdentifier("pr-details-\(row.pr.id)")
+        .padding(12).background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 10))
+    }
+}
+
+private struct ApprovalAvatars: View {
+    let approvals: [PullRequestApproval]
+    let headSHA: String
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            icons
+            ScrollView(.horizontal) { icons }.frame(height: 40)
+        }
+    }
+
+    private var icons: some View {
+        HStack(spacing: 5) {
+            ForEach(approvals) { approval in
+                Link(destination: approval.profileURL) {
+                    AsyncImage(url: approval.avatarURL) { phase in
+                        if let image = phase.image {
+                            image.resizable().scaledToFill()
+                        } else {
+                            Circle().fill(.secondary.opacity(0.15))
+                                .overlay(Text(String(approval.login.prefix(1)).uppercased()).font(.caption.weight(.semibold)))
                         }
-                    }
-                    ForEach(row.runs) { run in RunRow(run: run) }
-                }.padding(.top, 6)
-            } label: { Text("Checks (\(row.pr.checks.count))").font(.caption).foregroundStyle(.secondary) }
-        }.padding(12).background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 10))
+                    }.frame(width: 26, height: 26).clipShape(Circle())
+                }.buttonStyle(.plain)
+                    .accessibilityLabel("Approved by @\(approval.login)")
+                    .help("Approved by @\(approval.login)" + (approval.commitSHA == headSHA ? "" : " · earlier revision"))
+            }
+        }
     }
 }
 
@@ -242,7 +280,13 @@ struct SettingsView: View {
                         Text("seconds (15–3600)").foregroundStyle(.secondary)
                     }
                     Toggle("Gently pulse the colored menu bar icon", isOn: $value.blinking)
-                    Toggle("Play a quiet click when status changes", isOn: $value.sound)
+                    HStack {
+                        Toggle("Play a quiet click when status changes", isOn: $value.sound)
+                        Button { store.playClick() } label: { Image(systemName: "speaker.wave.1") }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel("Preview click sound")
+                            .help("Preview the click, even when automatic sounds are off.")
+                    }
                     Toggle("Launch at login", isOn: $value.launchAtLogin)
                     Text("The first check is silent. Right-click the menu bar icon to pause or resume. Pausing stops polling and pulsing.")
                         .font(.caption).foregroundStyle(.secondary)

@@ -61,7 +61,7 @@ import Testing
                 viewer,
                 { _ in self.search([
                     self.pr(1, decision: nil, checks: [self.checkRun("draft-failed", conclusion: "FAILURE")],
-                            draft: true, nextCheck: "draft-checks-2"),
+                            draft: true, nextCheck: "draft-checks-2", nextReview: "draft-reviews-2"),
                     self.pr(2)
                 ]) }
             ])
@@ -136,28 +136,28 @@ import Testing
     @Test func testFallbackApprovalsRequireCurrentHeadAndIgnoreDismissedAndPendingReviews() async throws { defer { finishFixtures() }
             let (client, _) = makeClient([
                 viewer,
-                { _ in self.search((1...5).map { self.pr($0, decision: nil) }) },
-                { _ in self.reviews(1, [self.review("APPROVED", sha: "sha-1")]) },
-                { _ in self.reviews(2, [self.review("APPROVED", sha: "old-sha")]) },
-                { _ in self.reviews(3, [self.review("DISMISSED", sha: "sha-3")]) },
-                { _ in self.reviews(4, [self.review("PENDING", sha: "sha-4", submitted: false)]) },
-                { _ in self.reviews(5, [self.review("APPROVED", sha: "sha-5", author: false)]) }
+                { _ in self.search([
+                    self.pr(1, decision: nil, reviews: [self.review("APPROVED", sha: "sha-1")]),
+                    self.pr(2, decision: nil, reviews: [self.review("APPROVED", sha: "old-sha")]),
+                    self.pr(3, decision: nil, reviews: [self.review("DISMISSED", sha: "sha-3")]),
+                    self.pr(4, decision: nil, reviews: [self.review("PENDING", sha: "sha-4", submitted: false)]),
+                    self.pr(5, decision: nil, reviews: [self.review("APPROVED", sha: "sha-5", author: false)])
+                ]) }
             ])
             let snapshot = try await client.fetch(repositories: [], includeRecentlyClosed: false)
             #expect(snapshot.open.map(\.reviewDecision) == ["APPROVED", "", "", "", ""])
             #expect(snapshot.open.map(\.signal) == [.success, .waiting, .waiting, .waiting, .waiting])
+            #expect(snapshot.open.map { $0.approvals.map(\.commitSHA) } == [["sha-1"], ["old-sha"], [], [], []])
          }
 
     @Test func testReviewFallbackPaginatesAndChangesRequestedOverridesApproval() async throws { defer { finishFixtures() }
             let (client, _) = makeClient([
                 viewer,
-                { _ in self.search([self.pr(1, decision: nil)]) },
+                { _ in self.search([self.pr(1, decision: nil,
+                    reviews: (0..<20).map { self.review("APPROVED", sha: "sha-1", login: "reviewer-\($0)") },
+                    nextReview: "reviews-2")]) },
                 { request in
-                    #expect(request.query.contains("latestOpinionatedReviews"))
                     #expect(request.variables["id"] as? String == "pr-1")
-                    return self.reviews(1, [self.review("APPROVED", sha: "sha-1")], next: "reviews-2")
-                },
-                { request in
                     #expect(request.variables["after"] as? String == "reviews-2")
                     // A request for changes remains relevant after more commits until resolved.
                     return self.reviews(1, [self.review("CHANGES_REQUESTED", sha: "old-sha")])
@@ -167,6 +167,21 @@ import Testing
             #expect(snapshot.open[0].reviewDecision == "CHANGES_REQUESTED")
             #expect(snapshot.open[0].reviewLabel == "Changes requested")
             #expect(snapshot.open[0].signal == .waiting)
+            #expect(snapshot.open[0].approvals.count == 20)
+         }
+
+    @Test func testFallbackApprovalCanArriveOnlyOnContinuation() async throws { defer { finishFixtures() }
+            let (client, _) = makeClient([
+                viewer,
+                { _ in self.search([self.pr(1, decision: nil,
+                    reviews: (0..<20).map { self.review("DISMISSED", sha: "sha-1", login: "reviewer-\($0)") },
+                    nextReview: "reviews-2")]) },
+                { _ in self.reviews(1, [self.review("APPROVED", sha: "sha-1", login: "current-reviewer")]) }
+            ])
+            let snapshot = try await client.fetch(repositories: [], includeRecentlyClosed: false)
+            #expect(snapshot.open[0].reviewDecision == "APPROVED")
+            #expect(snapshot.open[0].signal == .success)
+            #expect(snapshot.open[0].approvals.map(\.login) == ["current-reviewer"])
          }
 
     @Test func testAuthoritativeReviewDecisionDoesNotUseFallback() async throws { defer { finishFixtures() }
@@ -178,21 +193,73 @@ import Testing
             #expect(snapshot.open.map(\.reviewDecision) == ["REVIEW_REQUIRED", "CHANGES_REQUESTED"])
          }
 
+    @Test func testInlineApprovalAvatarsPreserveAuthoritativeDecisionWithoutExtraRequests() async throws { defer { finishFixtures() }
+            let (client, _) = makeClient([
+                viewer,
+                { request in
+                    #expect(request.variables["includeReviews"] as? Bool == true)
+                    return self.search([self.pr(1, decision: "REVIEW_REQUIRED", reviews: [
+                        self.review("APPROVED", sha: "sha-1", login: "alice"),
+                        self.review("APPROVED", sha: "old-sha", login: "bob"),
+                        self.review("DISMISSED", sha: "sha-1", login: "dismissed"),
+                        self.review("CHANGES_REQUESTED", sha: "sha-1", login: "requester"),
+                        self.review("PENDING", sha: "sha-1", login: "pending"),
+                        self.review("APPROVED", sha: "sha-1", submitted: false, login: "unsubmitted"),
+                        self.review("APPROVED", sha: "sha-1", author: false),
+                        self.review("APPROVED", sha: "sha-1", login: "bad-avatar", avatarURL: "not-an-absolute-url"),
+                        self.review("APPROVED", sha: "sha-1", login: "bad-profile", profileURL: "file:///tmp/profile"),
+                        self.review("APPROVED", sha: "", login: "missing-commit")
+                    ])])
+                }
+            ])
+            let snapshot = try await client.fetch(repositories: [], includeRecentlyClosed: false)
+            let pr = try #require(snapshot.open.first)
+            #expect(pr.reviewDecision == "REVIEW_REQUIRED")
+            #expect(pr.signal == .waiting)
+            #expect(pr.approvals.map(\.login) == ["alice", "bob"])
+            #expect(pr.approvals.map(\.commitSHA) == ["sha-1", "old-sha"])
+            #expect(pr.approvals.first?.avatarURL == URL(string: "https://avatars.githubusercontent.com/alice"))
+            #expect(pr.approvals.first?.profileURL == URL(string: "https://github.com/alice"))
+         }
+
+    @Test func testAuthoritativeApprovalsPaginateAllOneHundredTwentyOneReviews() async throws { defer { finishFixtures() }
+            let opinions = (0..<121).map { review("APPROVED", sha: "sha-1", login: "reviewer-\($0)") }
+            let (client, _) = makeClient([
+                viewer,
+                { _ in self.search([self.pr(1, reviews: Array(opinions.prefix(20)), nextReview: "reviews-2")]) },
+                { request in
+                    #expect(request.variables["id"] as? String == "pr-1")
+                    #expect(request.variables["after"] as? String == "reviews-2")
+                    return self.reviews(1, Array(opinions[20..<120]), next: "reviews-3")
+                },
+                { request in
+                    #expect(request.variables["after"] as? String == "reviews-3")
+                    return self.reviews(1, [opinions[120]])
+                }
+            ])
+            let snapshot = try await client.fetch(repositories: [], includeRecentlyClosed: false)
+            #expect(snapshot.open[0].reviewDecision == "APPROVED")
+            #expect(snapshot.open[0].approvals.map(\.login) == (0..<121).map { "reviewer-\($0)" })
+         }
+
     @Test func testRecentlyClosedIncludesMergedHeadForPostMergeCorrelation() async throws { defer { finishFixtures() }
             let (client, _) = makeClient([
                 viewer,
                 { request in
                     #expect(request.search.contains("is:open"))
+                    #expect(request.variables["includeReviews"] as? Bool == true)
                     #expect(request.search.contains("repo:acme/repo"))
                     return self.search([])
                 },
                 { request in
                     #expect(request.search.contains("is:closed"))
+                    #expect(request.variables["includeReviews"] as? Bool == false)
                     #expect(request.search.contains("author:octocat"))
                     let qualifier = request.search.split(separator: " ").first { $0.hasPrefix("closed:>=") }
                     let timestamp = qualifier.map { String($0.dropFirst("closed:>=".count)) }
                     #expect(timestamp.flatMap { ISO8601DateFormatter().date(from: $0) } != nil)
                     var merged = self.pr(7, decision: nil)
+                    merged.removeValue(forKey: "latestOpinionatedReviews")
                     merged["state"] = "MERGED"
                     var draft = self.pr(8, decision: nil, draft: true, nextCheck: "draft-checks-2")
                     draft["state"] = "CLOSED"
@@ -205,6 +272,7 @@ import Testing
             #expect(snapshot.ignoredDraftIDs == ["acme/repo#8"])
             #expect(snapshot.recentlyClosed[0].state == "MERGED")
             #expect(snapshot.recentlyClosed[0].reviewDecision.isEmpty)
+            #expect(snapshot.recentlyClosed[0].approvals.isEmpty)
             #expect(snapshot.recentlyClosed[0].headSHA == "sha-7")
             #expect(snapshot.recentlyClosed[0].branch == "feature-7")
             #expect(snapshot.recentlyClosed[0].repository == "acme/repo")
@@ -255,12 +323,55 @@ import Testing
     @Test func testReviewHeadChangeDoesNotApplyAnApprovalToAnotherRevision() async throws { defer { finishFixtures() }
             let (client, _) = makeClient([
                 viewer,
-                { _ in self.search([self.pr(1, decision: nil)]) },
+                { _ in self.search([self.pr(1, decision: nil,
+                    reviews: [self.review("APPROVED", sha: "sha-1")], nextReview: "reviews-2")]) },
                 { _ in self.reviews(2, [self.review("APPROVED", sha: "sha-2")]) }
             ])
             do {
                 _ = try await client.fetch(repositories: [], includeRecentlyClosed: false)
                 Issue.record("Changed review head must fail, not turn green")
+            } catch { #expect(error.localizedDescription.contains("incomplete")) }
+         }
+
+    @Test func testRepeatedReviewCursorDiscardsPartialApprovals() async throws { defer { finishFixtures() }
+            let (client, _) = makeClient([
+                viewer,
+                { _ in self.search([self.pr(1, reviews: [self.review("APPROVED", sha: "sha-1")], nextReview: "same")]) },
+                { _ in self.reviews(1, [self.review("APPROVED", sha: "sha-1", login: "second")], next: "same") }
+            ])
+            do {
+                _ = try await client.fetch(repositories: [], includeRecentlyClosed: false)
+                Issue.record("Repeated review cursor must discard partial approvals")
+            } catch { #expect(error.localizedDescription.contains("pagination")) }
+         }
+
+    @Test func testMissingReviewCursorDiscardsPartialApprovals() async throws { defer { finishFixtures() }
+            let (client, _) = makeClient([
+                viewer,
+                { _ in
+                    var node = self.pr(1)
+                    node["latestOpinionatedReviews"] = [
+                        "nodes": [self.review("APPROVED", sha: "sha-1")],
+                        "pageInfo": ["hasNextPage": true, "endCursor": NSNull()]
+                    ]
+                    return self.search([node])
+                }
+            ])
+            do {
+                _ = try await client.fetch(repositories: [], includeRecentlyClosed: false)
+                Issue.record("Missing review cursor must not return partial approvals")
+            } catch { #expect(error.localizedDescription.contains("pagination")) }
+         }
+
+    @Test func testMissingReviewPageDiscardsPartialSnapshot() async throws { defer { finishFixtures() }
+            let (client, _) = makeClient([
+                viewer,
+                { _ in self.search([self.pr(1), self.pr(2, nextReview: "reviews-2")]) },
+                { _ in ["data": ["node": ["headRefOid": "sha-2", "latestOpinionatedReviews": NSNull()]]] }
+            ])
+            do {
+                _ = try await client.fetch(repositories: [], includeRecentlyClosed: false)
+                Issue.record("Missing continuation must discard the whole snapshot")
             } catch { #expect(error.localizedDescription.contains("incomplete")) }
          }
 
@@ -411,11 +522,12 @@ import Testing
     }
 
     private func pr(_ number: Int, decision: String? = "APPROVED", checks: [[String: Any]] = [], draft: Bool = false,
-                    nextCheck: String? = nil) -> [String: Any] {
+                    nextCheck: String? = nil, reviews: [[String: Any]] = [], nextReview: String? = nil) -> [String: Any] {
         ["id": "pr-\(number)", "number": number, "title": "Pull request \(number)",
          "url": "https://github.com/acme/repo/pull/\(number)", "repository": ["nameWithOwner": "acme/repo"],
          "headRefOid": "sha-\(number)", "headRefName": "feature-\(number)", "state": "OPEN",
          "reviewDecision": decision as Any? ?? NSNull(), "isDraft": draft,
+         "latestOpinionatedReviews": page(reviews, next: nextReview),
          "commits": ["nodes": [["commit": ["id": "commit-\(number)", "oid": "sha-\(number)",
                                            "statusCheckRollup": ["contexts": page(checks, next: nextCheck)]]]]]]
     }
@@ -429,10 +541,12 @@ import Testing
         ["__typename": "StatusContext", "id": id, "context": id, "state": state, "targetUrl": NSNull()]
     }
 
-    private func review(_ state: String, sha: String, submitted: Bool = true, author: Bool = true) -> [String: Any] {
+    private func review(_ state: String, sha: String, submitted: Bool = true, author: Bool = true,
+                        login: String = "reviewer", avatarURL: String? = nil, profileURL: String? = nil) -> [String: Any] {
         ["state": state, "commit": ["oid": sha],
          "submittedAt": submitted ? "2026-01-01T00:00:00Z" as Any : NSNull(),
-         "author": author ? ["login": "reviewer"] as Any : NSNull()]
+         "author": author ? ["login": login, "avatarUrl": avatarURL ?? "https://avatars.githubusercontent.com/\(login)",
+                             "url": profileURL ?? "https://github.com/\(login)"] as Any : NSNull()]
     }
 
     private func reviews(_ number: Int, _ nodes: [[String: Any]], next: String? = nil) -> [String: Any] {

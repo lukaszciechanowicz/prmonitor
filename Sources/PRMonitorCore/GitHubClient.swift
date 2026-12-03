@@ -14,12 +14,12 @@ public struct GitHubClient {
         let scopes = try repositoryScopes(repositories)
         let viewer: ViewerResponse = try await request("query BeaconViewer { viewer { login } }")
         let login = viewer.viewer.login
-        let open = try await search(login: login, scopes: scopes, state: "is:open")
+        let open = try await search(login: login, scopes: scopes, state: "is:open", includeReviews: true)
         var closed: [PullRequest] = []
         var ignoredDraftIDs = open.ignoredDraftIDs
         if includeRecentlyClosed {
             let cutoff = ISO8601DateFormatter().string(from: Date().addingTimeInterval(-30 * 24 * 60 * 60))
-            let result = try await search(login: login, scopes: scopes, state: "is:closed closed:>=\(cutoff)")
+            let result = try await search(login: login, scopes: scopes, state: "is:closed closed:>=\(cutoff)", includeReviews: false)
             closed = result.prs
             ignoredDraftIDs.formUnion(result.ignoredDraftIDs)
         }
@@ -46,7 +46,7 @@ public struct GitHubClient {
         return scopes.isEmpty ? [""] : scopes
     }
 
-    private func search(login: String, scopes: [String], state: String) async throws -> (prs: [PullRequest], ignoredDraftIDs: Set<String>) {
+    private func search(login: String, scopes: [String], state: String, includeReviews: Bool) async throws -> (prs: [PullRequest], ignoredDraftIDs: Set<String>) {
         var result: [PullRequest] = []
         var seenPRs = Set<String>()
         var ignoredDraftIDs = Set<String>()
@@ -58,7 +58,7 @@ public struct GitHubClient {
             repeat {
                 try Task.checkCancellation()
                 let response: SearchResponse = try await request(Self.searchQuery, variables: [
-                    "query": query, "after": cursor as Any? ?? NSNull()
+                    "query": query, "after": cursor as Any? ?? NSNull(), "includeReviews": includeReviews
                 ])
                 let page = response.search
                 // Search cannot expose results beyond 1,000, even when pageInfo says otherwise.
@@ -106,43 +106,54 @@ public struct GitHubClient {
                 page = next.contexts
             }
         }
-        let reviewDecision: String
-        if let decision = node.reviewDecision {
-            reviewDecision = decision
-        } else if node.state != "OPEN" {
-            // Closed PRs are fetched only to correlate post-merge Spacelift runs.
-            reviewDecision = ""
-        } else {
-            reviewDecision = try await reviewFallback(id: node.id, headSHA: node.headRefOid)
-        }
+        let reviews = try await reviewSummary(node)
         return PullRequest(repository: node.repository.nameWithOwner, number: node.number, title: node.title,
                            url: node.url, headSHA: node.headRefOid, branch: node.headRefName,
-                           state: node.state, reviewDecision: reviewDecision, isDraft: node.isDraft, checks: checks)
+                           state: node.state, reviewDecision: reviews.decision, isDraft: node.isDraft,
+                           checks: checks, approvals: reviews.approvals)
     }
 
-    private func reviewFallback(id: String, headSHA: String) async throws -> String {
-        var cursor: String?
+    private func reviewSummary(_ node: PRNode) async throws -> (decision: String, approvals: [PullRequestApproval]) {
+        // Closed PRs are fetched only to correlate post-merge Spacelift runs.
+        guard node.state == "OPEN" else { return (node.reviewDecision ?? "", []) }
+        guard var page = node.latestOpinionatedReviews else { throw Self.incompleteResponse }
         var cursors = Set<String>()
         var approved = false
         var changesRequested = false
-        repeat {
-            let response: ReviewsResponse = try await request(Self.reviewsQuery, variables: [
-                "id": id, "after": cursor as Any? ?? NSNull()
-            ])
-            guard let pr = response.node, pr.headRefOid == headSHA,
-                  let page = pr.latestOpinionatedReviews else { throw Self.incompleteResponse }
+        var approvals: [PullRequestApproval] = []
+        while true {
             // GitHub selects the latest opinion per reviewer, so a dismissed or superseded
             // approval cannot resurrect an older approval. Comments are not new opinions.
             for review in page.nodes {
                 guard let review else { throw Self.incompleteResponse }
-                guard review.author != nil, review.submittedAt != nil else { continue }
-                if review.state == "CHANGES_REQUESTED" { changesRequested = true }
-                if review.state == "APPROVED", review.commit?.oid == headSHA { approved = true }
+                guard let author = review.author, review.submittedAt != nil else { continue }
+                if node.reviewDecision == nil {
+                    if review.state == "CHANGES_REQUESTED" { changesRequested = true }
+                    if review.state == "APPROVED", review.commit?.oid == node.headRefOid { approved = true }
+                }
+                guard review.state == "APPROVED", !author.login.isEmpty,
+                      let commitSHA = review.commit?.oid, !commitSHA.isEmpty,
+                      let avatarURL = author.avatarUrl.flatMap(Self.reviewURL),
+                      let profileURL = author.url.flatMap(Self.reviewURL) else { continue }
+                approvals.append(PullRequestApproval(login: author.login, avatarURL: avatarURL,
+                                                     profileURL: profileURL, commitSHA: commitSHA))
             }
-            cursor = try page.pageInfo.nextCursor(seen: &cursors)
-        } while cursor != nil
-        if changesRequested { return "CHANGES_REQUESTED" }
-        return approved ? "APPROVED" : ""
+            guard let cursor = try page.pageInfo.nextCursor(seen: &cursors) else { break }
+            let response: ReviewsResponse = try await request(Self.reviewsQuery, variables: [
+                "id": node.id, "after": cursor
+            ])
+            guard let pr = response.node, pr.headRefOid == node.headRefOid,
+                  let next = pr.latestOpinionatedReviews else { throw Self.incompleteResponse }
+            page = next
+        }
+        let fallback = changesRequested ? "CHANGES_REQUESTED" : approved ? "APPROVED" : ""
+        return (node.reviewDecision ?? fallback, approvals)
+    }
+
+    private static func reviewURL(_ value: String) -> URL? {
+        guard let url = URL(string: value), let scheme = url.scheme,
+              scheme == "https" || scheme == "http", let host = url.host, !host.isEmpty else { return nil }
+        return url
     }
 
     private func request<T: Decodable>(_ query: String, variables: [String: Any] = [:]) async throws -> T {
@@ -168,13 +179,20 @@ public struct GitHubClient {
     ... on CheckRun { id name status conclusion detailsUrl }
     ... on StatusContext { id context state targetUrl }
     """
+    private static let reviewFields = """
+    state submittedAt author { login avatarUrl url } commit { oid }
+    """
     private static let searchQuery = """
-    query BeaconPullRequests($query: String!, $after: String) {
+    query BeaconPullRequests($query: String!, $after: String, $includeReviews: Boolean!) {
       search(query: $query, type: ISSUE, first: 20, after: $after) {
         issueCount pageInfo { hasNextPage endCursor }
         nodes { ... on PullRequest {
           id number title url headRefOid headRefName state reviewDecision isDraft
           repository { nameWithOwner }
+          latestOpinionatedReviews(first: 20) @include(if: $includeReviews) {
+            pageInfo { hasNextPage endCursor }
+            nodes { \(reviewFields) }
+          }
           commits(last: 1) { nodes { commit {
             id oid statusCheckRollup { contexts(first: 20) {
               pageInfo { hasNextPage endCursor }
@@ -200,7 +218,7 @@ public struct GitHubClient {
       node(id: $id) { ... on PullRequest {
         headRefOid latestOpinionatedReviews(first: 100, after: $after) {
           pageInfo { hasNextPage endCursor }
-          nodes { state submittedAt author { login } commit { oid } }
+          nodes { \(reviewFields) }
         }
       } }
     }
@@ -236,6 +254,7 @@ public struct GitHubClient {
         let headRefName: String
         let state: String
         let reviewDecision: String?
+        let latestOpinionatedReviews: ReviewPage?
         let isDraft: Bool
         let repository: Repository
         let commits: Commits
@@ -318,7 +337,11 @@ public struct GitHubClient {
         let submittedAt: String?
         let author: Author?
         let commit: ReviewCommit?
-        struct Author: Decodable { let login: String }
-        struct ReviewCommit: Decodable { let oid: String }
+        struct Author: Decodable {
+            let login: String
+            let avatarUrl: String?
+            let url: String?
+        }
+        struct ReviewCommit: Decodable { let oid: String? }
     }
 }

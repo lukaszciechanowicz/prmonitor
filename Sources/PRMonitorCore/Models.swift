@@ -15,6 +15,17 @@ public struct Check: Codable, Identifiable, Equatable, Sendable {
     }
 }
 
+public struct PullRequestApproval: Codable, Identifiable, Equatable, Sendable {
+    public var login: String
+    public var avatarURL: URL
+    public var profileURL: URL
+    public var commitSHA: String
+    public var id: String { login.lowercased() }
+    public init(login: String, avatarURL: URL, profileURL: URL, commitSHA: String) {
+        self.login = login; self.avatarURL = avatarURL; self.profileURL = profileURL; self.commitSHA = commitSHA
+    }
+}
+
 public struct PullRequest: Codable, Identifiable, Equatable, Sendable {
     public var id: String { "\(repository)#\(number)" }
     public var repository: String
@@ -27,11 +38,33 @@ public struct PullRequest: Codable, Identifiable, Equatable, Sendable {
     public var reviewDecision: String
     public var isDraft: Bool
     public var checks: [Check]
+    public var approvals: [PullRequestApproval]
     public init(repository: String, number: Int, title: String, url: URL, headSHA: String, branch: String,
-                state: String = "OPEN", reviewDecision: String = "", isDraft: Bool = false, checks: [Check] = []) {
+                state: String = "OPEN", reviewDecision: String = "", isDraft: Bool = false, checks: [Check] = [],
+                approvals: [PullRequestApproval] = []) {
         self.repository = repository; self.number = number; self.title = title; self.url = url
         self.headSHA = headSHA; self.branch = branch; self.state = state; self.reviewDecision = reviewDecision
-        self.isDraft = isDraft; self.checks = checks
+        self.isDraft = isDraft; self.checks = checks; self.approvals = approvals
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case repository, number, title, url, headSHA, branch, state, reviewDecision, isDraft, checks, approvals
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        repository = try container.decode(String.self, forKey: .repository)
+        number = try container.decode(Int.self, forKey: .number)
+        title = try container.decode(String.self, forKey: .title)
+        url = try container.decode(URL.self, forKey: .url)
+        headSHA = try container.decode(String.self, forKey: .headSHA)
+        branch = try container.decode(String.self, forKey: .branch)
+        state = try container.decode(String.self, forKey: .state)
+        reviewDecision = try container.decode(String.self, forKey: .reviewDecision)
+        isDraft = try container.decode(Bool.self, forKey: .isDraft)
+        checks = try container.decode([Check].self, forKey: .checks)
+        approvals = try container.contains(.approvals)
+            ? container.decode([PullRequestApproval].self, forKey: .approvals) : []
     }
     public var signal: Signal {
         if checks.contains(where: { $0.signal == .failure }) { return .failure }

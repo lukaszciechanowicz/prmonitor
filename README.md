@@ -6,7 +6,7 @@ My GitHub PRs and Spacelift stacks status monitor—keeping an eye on things fro
 
 The colored icon gently blinks. Blinking and quiet clicks are optional; preview the click in Settings. Right-click to pause. Filters show PR counts; **About** has the version and project links.
 
-Built to support a larger project that generates hundreds of PRs. As [Maciek](https://maciek.lewkowi.cz/) put it: **“You have to turn sadness into anger, and anger into pull requests.”**
+Built to support a larger project that generates hundreds of PRs. As [Maciek](https://maciek.lewkowi.cz/) put it: **“You have to forge sadness into anger, and anger into pull requests.”**
 
 **Definitely not production-ready:** a caffeine-powered polling loop built for me, so I can stop rage-refreshing my PRs.
 

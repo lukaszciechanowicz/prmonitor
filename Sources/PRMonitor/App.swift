@@ -172,7 +172,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .link: "https://github.com/lukaszciechanowicz/prmonitor"
         ])
         credits.append(NSAttributedString(
-            string: "\n\n“You have to turn sadness into anger, and anger into pull requests.”\n",
+            string: "\n\n“You have to forge sadness into anger, and anger into pull requests.”\n",
             attributes: [.font: NSFont.boldSystemFont(ofSize: NSFont.systemFontSize)]))
         credits.append(NSAttributedString(string: "— ", attributes: [.font: font]))
         credits.append(NSAttributedString(string: "Maciek", attributes: [
